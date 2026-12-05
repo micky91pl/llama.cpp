@@ -1,5 +1,6 @@
 #define _USE_MATH_DEFINES
 
+#include <cerrno>
 #include <assert.h>
 #include <inttypes.h>
 #include <stdio.h>
@@ -497,6 +498,8 @@ struct ggml_hexagon_shared_buffer {
         if (err != 0) {
             if (may_fail) {
                 GGML_LOG_ERROR("HEXDBG map FAILED %zu bytes fd %d pinned %d total %zu\n", size(), fd(), (int) pinned, (size_t) g_hexdbg_mapped);
+                GGML_LOG_ERROR("HEXDBG fail detail: base %p mod4k %zu mod2M %zu size %zu fd %d pinned %d extended %d flags %d err 0x%x errno %d\n", (void *) base(), (size_t) ((uintptr_t) base() % 4096), (size_t) ((uintptr_t) base() % (2u << 20)),
+               size(), fd(), (int) pinned, (int) extended, (int) flags, (unsigned) err, errno);
                 HEX_VERBOSE("ggml-hex: %s mmap failed (err 0x%08x) size %zu\n", sess->c_name(), (unsigned) err, size());
                 return false;
             }
