@@ -475,16 +475,16 @@ struct ggml_hexagon_shared_buffer {
     size_t       size()   const { return mem ? mem->size : 0;  }
     int          fd()     const { return mem ? mem->fd   : -1; }
 
-    void mmap() {
-        if (!this->mem)   return;
-        if (this->mapped) return;
+    bool mmap(bool may_fail = false) {
+        if (!this->mem)   return true;
+        if (this->mapped) return true;
 
         GGML_ASSERT(!this->pinned || !this->extended);
 
         fastrpc_map_flags flags = this->pinned ? FASTRPC_MAP_FD : (this->extended ? FASTRPC_MAP_FD_DELAYED_EXTENDED : FASTRPC_MAP_FD_DELAYED);
 
         int err = fastrpc_mmap(sess->domain_id, fd(), (void *) base(), 0, size(), flags);
-        if (err != 0) {
+        if (err != 0 && !may_fail) {
             if (this->extended) {
                 flags = FASTRPC_MAP_FD_EXTENDED;
             }
@@ -494,6 +494,10 @@ struct ggml_hexagon_shared_buffer {
         }
 
         if (err != 0) {
+            if (may_fail) {
+                HEX_VERBOSE("ggml-hex: %s mmap failed (err 0x%08x) size %zu\n", sess->c_name(), (unsigned) err, size());
+                return false;
+            }
             GGML_LOG_ERROR("ggml-hex: %s buffer mapping failed : domain_id %d size %zu fd %d error 0x%08x\n", sess->c_name(),
                     sess->domain_id, size(), fd(), (unsigned) err);
             if (!this->pinned) {
@@ -506,6 +510,7 @@ struct ggml_hexagon_shared_buffer {
                 sess->c_name(), (void *) base(), size(), fd(), pinned, extended);
 
         this->mapped = true;
+        return true;
     }
 
     void unmap() {
@@ -2131,6 +2136,55 @@ void ggml_hexagon_session::mmap_buffers() {
         collect_session(sub.get(), unmapped);
     }
 
+    // v73 and older: 32-bit IOVA window. Map only what the current batch uses
+    // and release idle buffers on demand.
+    const bool lazy = this->mdev.sessions.empty() && opt_arch < 75;
+
+    std::vector<ggml_hexagon_shared_buffer *> sorted;
+    for (auto * sbuf : unmapped) {
+        if (lazy && op_batch->find_buffer(sbuf->fd()) < 0) continue;
+        sorted.push_back(sbuf);
+    }
+    if (sorted.empty()) return;
+
+    std::sort(sorted.begin(), sorted.end(), [](const auto * a, const auto * b) {
+        if (a->size() != b->size()) {
+            return a->size() > b->size();
+        }
+        if (a->fd() != b->fd()) {
+            return a->fd() < b->fd();
+        }
+        return a->sess->domain_id < b->sess->domain_id;
+    });
+
+    for (auto * sbuf : sorted) {
+        if (sbuf->mmap(lazy)) continue;
+
+        // Out of IOVA space: let in-flight batches finish, then drop idle buffers.
+        if (this->batch_rsp_seq != this->batch_req_seq) {
+            this->flush_pending(true);
+        }
+        size_t freed = 0;
+        unsigned n = 0;
+        for (auto * b : this->buffers) {
+            if (b == sbuf || !b->mapped || b->pinned || b->extended) continue;
+            if (op_batch->find_buffer(b->fd()) >= 0) continue;
+            freed += b->size();
+            n++;
+            b->unmap();
+        }
+        GGML_LOG_WARN("ggml-hex: %s IOVA space exhausted mapping %zu bytes: unmapped %u idle buffers (%zu bytes)\n",
+                      this->c_name(), sbuf->size(), n, freed);
+        sbuf->mmap();   // last try, throws as before
+    }
+}
+
+    std::unordered_set<ggml_hexagon_shared_buffer *> unmapped;
+    collect_session(this, unmapped);
+    for (auto & sub : this->mdev.sessions) {
+        collect_session(sub.get(), unmapped);
+    }
+
     if (!unmapped.empty()) {
         std::vector<ggml_hexagon_shared_buffer *> sorted(unmapped.begin(), unmapped.end());
         std::sort(sorted.begin(), sorted.end(), [](const auto * a, const auto * b) {
@@ -3726,7 +3780,11 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
 
     // Update vmem default
     opt_vmem  = opt_arch >= 75 ? HTP_OP_MAX_VMEM_DEFAULT : 3000 * MiB;
-    opt_dma64 = opt_arch > 79 && (!str_dma64 || atoi(str_dma64) != 0);
+    if (opt_arch < 75) {
+        // 32-bit IOVA window: every mapping (data + 4K guard) is rounded up to a power of two
+        opt_mbuf_dyn    = 256 * MiB - 4096;
+        opt_mbuf_static = 256 * MiB - 4096;
+    }    opt_dma64 = opt_arch > 79 && (!str_dma64 || atoi(str_dma64) != 0);
 
     auto RE_ICASE = std::regex_constants::icase;
 
