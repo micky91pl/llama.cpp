@@ -2179,29 +2179,6 @@ void ggml_hexagon_session::mmap_buffers() {
     }
 }
 
-    std::unordered_set<ggml_hexagon_shared_buffer *> unmapped;
-    collect_session(this, unmapped);
-    for (auto & sub : this->mdev.sessions) {
-        collect_session(sub.get(), unmapped);
-    }
-
-    if (!unmapped.empty()) {
-        std::vector<ggml_hexagon_shared_buffer *> sorted(unmapped.begin(), unmapped.end());
-        std::sort(sorted.begin(), sorted.end(), [](const auto * a, const auto * b) {
-            if (a->size() != b->size()) {
-                return a->size() > b->size();
-            }
-            if (a->fd() != b->fd()) {
-                return a->fd() < b->fd();
-            }
-            return a->sess->domain_id < b->sess->domain_id;
-        });
-        for (auto * sbuf : sorted) {
-            sbuf->mmap();
-        }
-    }
-}
-
 void ggml_hexagon_session::clone_buffer(const ggml_hexagon_shared_buffer * sbuf)
 {
     GGML_ASSERT(sbuf && sbuf->mem);
