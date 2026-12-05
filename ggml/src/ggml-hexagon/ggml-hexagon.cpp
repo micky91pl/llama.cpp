@@ -520,24 +520,23 @@ struct ggml_hexagon_shared_buffer {
     void unmap() {
         if (!this->mapped) return;
 
+        int e1 = 0, e2 = 0;
         if (!this->pinned && mem) {
             // HTP might still hold a reference, tell it drop it
-            htp_iface_munmap(sess->handle, fd());
+            e1 = htp_iface_munmap(sess->handle, fd());
         }
 
         if (mem) {
-            fastrpc_munmap(sess->domain_id, fd(), (void *) base(), size());
+            e2 = fastrpc_munmap(sess->domain_id, fd(), (void *) base(), size());
         }
 
-        HEX_VERBOSE("ggml-hex: %s unmapped buffer: base %p size %zu fd %d\n", sess->c_name(),
-                (void *) base(), size(), fd());
-
         g_hexdbg_mapped -= size();
-        GGML_LOG_ERROR("HEXDBG unmapped %zu bytes fd %d total %zu\n", size(), fd(), (size_t) g_hexdbg_mapped);
+        GGML_LOG_ERROR("HEXDBG unmapped %zu bytes fd %d htp_munmap=0x%x fastrpc_munmap=0x%x total %zu\n",
+                       size(), fd(), (unsigned) e1, (unsigned) e2, (size_t) g_hexdbg_mapped);
 
         this->mapped = false;
     }
-
+    
     void alloc(size_t size) {
         if (this->mem) return;
 
@@ -2168,7 +2167,6 @@ void ggml_hexagon_session::mmap_buffers() {
     for (auto * sbuf : sorted) {
         if (sbuf->mmap(lazy)) continue;
 
-        // Out of IOVA space: let in-flight batches finish, then drop idle buffers.
         if (this->batch_rsp_seq != this->batch_req_seq) {
             this->flush_pending(true);
         }
@@ -2181,8 +2179,9 @@ void ggml_hexagon_session::mmap_buffers() {
             n++;
             b->unmap();
         }
-        GGML_LOG_WARN("ggml-hex: %s IOVA space exhausted mapping %zu bytes: unmapped %u idle buffers (%zu bytes)\n",
-                      this->c_name(), sbuf->size(), n, freed);
+        GGML_LOG_ERROR("HEXDBG IOVA exhausted mapping %zu bytes fd %d: unmapped %u idle buffers (%zu bytes), mapped now %zu\n",
+                       sbuf->size(), sbuf->fd(), n, freed, (size_t) g_hexdbg_mapped);
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
         sbuf->mmap();   // last try, throws as before
     }
 }
