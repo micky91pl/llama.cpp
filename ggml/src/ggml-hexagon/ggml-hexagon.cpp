@@ -3967,12 +3967,12 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
         opt_device_configs[0].mdev_group.clear();
     }
 
-#if defined(__ANDROID__)
-#    if (opt_arch < 75) {
-#        opt_ndev = 1;
-#        GGML_LOG_WARN("ggml-hex: forcing ndev to 1 for SoCs archs lower than v75.\n");
-#    }
-#endif
+//#if defined(__ANDROID__)
+//    if (opt_arch < 75) {
+//        opt_ndev = 1;
+//        GGML_LOG_WARN("ggml-hex: forcing ndev to 1 for SoCs archs lower than v75.\n");
+//    }
+//#endif
 
     // Resolve domain info for all configured devices
     ggml_hexagon_discover_devices();
