@@ -133,6 +133,7 @@ static const char * htp_power_mode_to_str(int mode) {
 size_t opt_mbuf_dyn    = 512ul * 1024 * 1024;      // max dynamic (compute) buffer size
 size_t opt_mbuf_static = 1ul * 1024 * 1024 * 1024; // max static (weight/KV) buffer size
 size_t opt_mbuf_total  = 0;                        // total buffer space limit (0 = unconstrained)
+static std::atomic<size_t> g_hexdbg_mapped{0};
 
 int    opt_mm_select     = 3; // 3 = W8A8 INT HMX -> FP16 HMX -> HVX -> CPU (default), 2 = FP16 HMX -> HVX -> CPU, 1 = HVX -> CPU, 0 = CPU
 int    opt_mm_fwht       = 1; // 0 = off, 1 = auto (default, Q6_K/Q8_0/F8_E4M3), 2 = always enable online block-32 FWHT in W8A8 HMX matmul
@@ -495,6 +496,7 @@ struct ggml_hexagon_shared_buffer {
 
         if (err != 0) {
             if (may_fail) {
+                GGML_LOG_ERROR("HEXDBG map FAILED %zu bytes fd %d pinned %d total %zu\n", size(), fd(), (int) pinned, (size_t) g_hexdbg_mapped);
                 HEX_VERBOSE("ggml-hex: %s mmap failed (err 0x%08x) size %zu\n", sess->c_name(), (unsigned) err, size());
                 return false;
             }
@@ -510,6 +512,8 @@ struct ggml_hexagon_shared_buffer {
                 sess->c_name(), (void *) base(), size(), fd(), pinned, extended);
 
         this->mapped = true;
+        g_hexdbg_mapped += size();
+        GGML_LOG_ERROR("HEXDBG mapped %zu bytes fd %d pinned %d total %zu\n", size(), fd(), (int) pinned, (size_t) g_hexdbg_mapped);
         return true;
     }
 
@@ -527,6 +531,9 @@ struct ggml_hexagon_shared_buffer {
 
         HEX_VERBOSE("ggml-hex: %s unmapped buffer: base %p size %zu fd %d\n", sess->c_name(),
                 (void *) base(), size(), fd());
+
+        g_hexdbg_mapped -= size();
+        GGML_LOG_ERROR("HEXDBG unmapped %zu bytes fd %d total %zu\n", size(), fd(), (size_t) g_hexdbg_mapped);
 
         this->mapped = false;
     }
@@ -2139,6 +2146,7 @@ void ggml_hexagon_session::mmap_buffers() {
     // v73 and older: 32-bit IOVA window. Map only what the current batch uses
     // and release idle buffers on demand.
     const bool lazy = this->mdev.sessions.empty() && opt_arch < 75;
+    GGML_LOG_ERROR("HEXDBG mmap_buffers v1 lazy=%d candidates=%zu\n", (int) lazy, unmapped.size());
 
     std::vector<ggml_hexagon_shared_buffer *> sorted;
     for (auto * sbuf : unmapped) {
