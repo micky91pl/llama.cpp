@@ -2182,7 +2182,15 @@ void ggml_hexagon_session::mmap_buffers() {
         GGML_LOG_ERROR("HEXDBG IOVA exhausted mapping %zu bytes fd %d: unmapped %u idle buffers (%zu bytes), mapped now %zu\n",
                        sbuf->size(), sbuf->fd(), n, freed, (size_t) g_hexdbg_mapped);
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
-        sbuf->mmap();   // last try, throws as before
+        if (sbuf->mmap(true)) { GGML_LOG_ERROR("HEXDBG retry1 OK\n"); continue; }
+        GGML_LOG_ERROR("HEXDBG retry1 FAILED, unmapping ALL unpinned (diagnostic)\n");
+        for (auto * b : this->buffers) {
+            if (b == sbuf || !b->mapped || b->pinned) continue;
+            b->unmap();
+        }
+        const bool ok = sbuf->mmap(true);
+        GGML_LOG_ERROR("HEXDBG retry2 %s, mapped now %zu\n", ok ? "OK" : "FAILED", (size_t) g_hexdbg_mapped);
+        if (!ok) { sbuf->mmap(); }   // throws as before
     }
 }
 
