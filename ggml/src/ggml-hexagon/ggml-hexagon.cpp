@@ -135,6 +135,7 @@ size_t opt_mbuf_dyn    = 512ul * 1024 * 1024;      // max dynamic (compute) buff
 size_t opt_mbuf_static = 1ul * 1024 * 1024 * 1024; // max static (weight/KV) buffer size
 size_t opt_mbuf_total  = 0;                        // total buffer space limit (0 = unconstrained)
 static std::atomic<size_t> g_hexdbg_mapped{0};
+static int g_hextest = 0;  // bit0: RPCMEM_HEAP_NOREG, bit1: FASTRPC_MAP_FD zamiast DELAYED
 
 int    opt_mm_select     = 3; // 3 = W8A8 INT HMX -> FP16 HMX -> HVX -> CPU (default), 2 = FP16 HMX -> HVX -> CPU, 1 = HVX -> CPU, 0 = CPU
 int    opt_mm_fwht       = 1; // 0 = off, 1 = auto (default, Q6_K/Q8_0/F8_E4M3), 2 = always enable online block-32 FWHT in W8A8 HMX matmul
@@ -446,7 +447,7 @@ struct ggml_hexagon_rpcmem_block {
     std::unordered_set<ggml_hexagon_session *> clones;
 
     ggml_hexagon_rpcmem_block(size_t size) {
-        base = (uint8_t *) rpcmem_alloc2(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, size);
+        base = (uint8_t *) rpcmem_alloc2(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS | ((g_hextest & 1) ? RPCMEM_HEAP_NOREG : 0), size);
         if (!base) {
             throw std::runtime_error("ggml-hex: rpcmem_alloc failed");
         }
@@ -483,7 +484,7 @@ struct ggml_hexagon_shared_buffer {
 
         GGML_ASSERT(!this->pinned || !this->extended);
 
-        fastrpc_map_flags flags = this->pinned ? FASTRPC_MAP_FD : (this->extended ? FASTRPC_MAP_FD_DELAYED_EXTENDED : FASTRPC_MAP_FD_DELAYED);
+        fastrpc_map_flags flags = this->pinned ? FASTRPC_MAP_FD : (this->extended ? FASTRPC_MAP_FD_DELAYED_EXTENDED : ((g_hextest & 2) ? FASTRPC_MAP_FD : FASTRPC_MAP_FD_DELAYED));
 
         int err = fastrpc_mmap(sess->domain_id, fd(), (void *) base(), 0, size(), flags);
         if (err != 0 && !may_fail) {
@@ -3834,6 +3835,8 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     }
     opt_vmem    = str_vmem    ? parse_size(str_vmem)   : opt_vmem;
     opt_hostbuf = str_hostbuf ? atoi(str_hostbuf) != 0 : opt_hostbuf;
+    if (const char * s = getenv("GGML_HEXAGON_TEST")) g_hextest = atoi(s); 
+    GGML_LOG_ERROR("HEXDBG test=%d\n", g_hextest);
 
     // Parse device configuration
     const char * str_devices  = getenv("GGML_HEXAGON_DEVICES");
