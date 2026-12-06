@@ -98,25 +98,24 @@ static inline uint64_t htp_mmap(uint32_t fd, uint64_t size, uint32_t flags) {
     return 0;
 }
 
-static inline void htp_munmap(uint64_t va, uint64_t size, uint32_t flags) {
+static inline int htp_munmap(uint64_t va, uint64_t size, uint32_t flags) {
 #if __HVX_ARCH__ > 79
     if (flags & HTP_BUF_EXTENDED) {
         HAP_mem_req_payload_t payload;
         memset(&payload, 0, sizeof(payload));
-        payload.request_id   = HAP_MEM_UNMAP;
+        payload.request_id    = HAP_MEM_UNMAP;
         payload.munmap.dsp_va = va;
         payload.munmap.len    = size;
-        HAP_mem_request(&payload);
-        return;
+        return HAP_mem_request(&payload);
     }
 #endif
 
 #if __HVX_ARCH__ > 73
-    HAP_munmap2((void *) (uintptr_t) va, (size_t) size);
+    return HAP_munmap2((void *) (uintptr_t) va, (size_t) size);
 #else
-    HAP_munmap((void *) (uintptr_t) va, (int) size);
+    return HAP_munmap((void *) (uintptr_t) va, (int) size);
 #endif
-}
+}h
 
 AEEResult htp_iface_open(const char * uri, remote_handle64 * handle) {
     (void) uri;
@@ -268,20 +267,25 @@ AEEResult htp_iface_munmap(remote_handle64 handle, uint32 fd) {
         return AEE_EBADPARM;
     }
     struct htp_context * ctx = h->ctx;
+    AEEResult res = AEE_SUCCESS;
 
     for (uint32_t i=0; i<HTP_MAX_MMAPS; i++) {
         struct htp_mmap *m = &ctx->mmap[i];
-        if (fd < 0 || m->fd == fd) {
+        if (m->size && (fd == (uint32_t) -1 || m->fd == fd)) {
             FARF(HIGH, "unmmap : base 0x%llx fd %u size %llu", (unsigned long long) m->base, m->fd, (unsigned long long) m->size);
-            htp_munmap(m->base, m->size, m->flags);
+            int e = htp_munmap(m->base, m->size, m->flags);
+            if (e != 0) {
+                FARF(ERROR, "unmap failed : fd %u err %d", m->fd, e);
+                res = (AEEResult) (0x7000 + (e & 0xfff));
+            }
             m->size   = 0;
-            m->base   = NULL;
+            m->base   = 0;
             m->fd     = -1;
             m->flags  = 0;
         }
     }
 
-    return AEE_SUCCESS;
+    return res;
 }
 
 static void vtcm_acquire(struct htp_context * ctx) {
