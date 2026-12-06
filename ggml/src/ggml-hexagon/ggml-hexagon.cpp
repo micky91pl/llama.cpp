@@ -2192,6 +2192,14 @@ void ggml_hexagon_session::mmap_buffers() {
             if (b == sbuf || !b->mapped || b->pinned) continue;
             b->unmap();
         }
+        for (size_t mib : {1, 16, 64, 128, 217}) {
+            try {
+                ggml_hexagon_shared_buffer probe(this, mib * 1024 * 1024 - 8192);
+                GGML_LOG_ERROR("HEXDBG probe %zu MiB: %s\n", mib, probe.mmap(true) ? "OK" : "FAILED");
+            } catch (const std::exception & e) {
+                GGML_LOG_ERROR("HEXDBG probe %zu MiB: alloc threw %s\n", mib, e.what());
+            }
+        }
         const bool ok = sbuf->mmap(true);
         GGML_LOG_ERROR("HEXDBG retry2 %s, mapped now %zu\n", ok ? "OK" : "FAILED", (size_t) g_hexdbg_mapped);
         if (!ok) { sbuf->mmap(); }   // throws as before
