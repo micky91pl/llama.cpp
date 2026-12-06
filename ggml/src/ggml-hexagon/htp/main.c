@@ -115,7 +115,7 @@ static inline int htp_munmap(uint64_t va, uint64_t size, uint32_t flags) {
 #else
     return HAP_munmap((void *) (uintptr_t) va, (int) size);
 #endif
-}h
+}
 
 AEEResult htp_iface_open(const char * uri, remote_handle64 * handle) {
     (void) uri;
