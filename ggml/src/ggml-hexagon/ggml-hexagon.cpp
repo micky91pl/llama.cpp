@@ -136,6 +136,7 @@ size_t opt_mbuf_static = 1ul * 1024 * 1024 * 1024; // max static (weight/KV) buf
 size_t opt_mbuf_total  = 0;                        // total buffer space limit (0 = unconstrained)
 static std::atomic<size_t> g_hexdbg_mapped{0};
 static int g_hextest = 0;  // bit0: RPCMEM_HEAP_NOREG, bit1: FASTRPC_MAP_FD zamiast DELAYED
+static bool g_hexdbg_quiet = false;
 
 int    opt_mm_select     = 3; // 3 = W8A8 INT HMX -> FP16 HMX -> HVX -> CPU (default), 2 = FP16 HMX -> HVX -> CPU, 1 = HVX -> CPU, 0 = CPU
 int    opt_mm_fwht       = 1; // 0 = off, 1 = auto (default, Q6_K/Q8_0/F8_E4M3), 2 = always enable online block-32 FWHT in W8A8 HMX matmul
@@ -498,6 +499,7 @@ struct ggml_hexagon_shared_buffer {
 
         if (err != 0) {
             if (may_fail) {
+                if (g_hexdbg_quiet) return false;
                 GGML_LOG_ERROR("HEXDBG map FAILED %zu bytes fd %d pinned %d total %zu\n", size(), fd(), (int) pinned, (size_t) g_hexdbg_mapped);
                 GGML_LOG_ERROR("HEXDBG fail detail: base %p mod4k %zu mod2M %zu size %zu fd %d pinned %d extended %d flags %d err 0x%x errno %d\n", (void *) base(), (size_t) ((uintptr_t) base() % 4096), (size_t) ((uintptr_t) base() % (2u << 20)),
                size(), fd(), (int) pinned, (int) extended, (int) flags, (unsigned) err, errno);
@@ -517,7 +519,7 @@ struct ggml_hexagon_shared_buffer {
 
         this->mapped = true;
         g_hexdbg_mapped += size();
-        GGML_LOG_ERROR("HEXDBG mapped %zu bytes fd %d pinned %d total %zu\n", size(), fd(), (int) pinned, (size_t) g_hexdbg_mapped);
+        if (!g_hexdbg_quiet) GGML_LOG_ERROR("HEXDBG mapped %zu bytes fd %d pinned %d total %zu\n", size(), fd(), (int) pinned, (size_t) g_hexdbg_mapped);
         return true;
     }
 
@@ -525,17 +527,19 @@ struct ggml_hexagon_shared_buffer {
         if (!this->mapped) return;
 
         int e1 = 0, e2 = 0;
+        const bool host_first = (g_hextest & 4) != 0;
+        if (host_first && mem) {
+            e2 = fastrpc_munmap(sess->domain_id, fd(), (void *) base(), size());
+        }
         if (!this->pinned && mem) {
-            // HTP might still hold a reference, tell it drop it
             e1 = htp_iface_munmap(sess->handle, fd());
         }
-
-        if (mem) {
+        if (!host_first && mem) {
             e2 = fastrpc_munmap(sess->domain_id, fd(), (void *) base(), size());
         }
 
         g_hexdbg_mapped -= size();
-        GGML_LOG_ERROR("HEXDBG unmapped %zu bytes fd %d htp_munmap=0x%x fastrpc_munmap=0x%x total %zu\n",
+        if (!g_hexdbg_quiet) GGML_LOG_ERROR("HEXDBG unmapped %zu bytes fd %d htp_munmap=0x%x fastrpc_munmap=0x%x total %zu\n",
                        size(), fd(), (unsigned) e1, (unsigned) e2, (size_t) g_hexdbg_mapped);
 
         this->mapped = false;
@@ -2126,6 +2130,23 @@ void ggml_hexagon_session::enqueue_allreduce(
     this->enqueue_op(ar_node, /*fusable=*/ true);
 }
 
+static size_t hexdbg_maxmap(ggml_hexagon_session * sess) {
+    const bool q = g_hexdbg_quiet;
+    g_hexdbg_quiet = true;
+    size_t lo = 0, hi = 1024;   // MiB
+    while (lo < hi) {
+        const size_t mid = (lo + hi + 1) / 2;
+        bool ok = false;
+        try {
+            ggml_hexagon_shared_buffer probe(sess, mid * 1024 * 1024 - 8192);
+            ok = probe.mmap(true);
+        } catch (...) {}
+        if (ok) lo = mid; else hi = mid - 1;
+    }
+    g_hexdbg_quiet = q;
+    return lo;
+}
+
 void ggml_hexagon_session::mmap_buffers() {
     auto collect_session = [](ggml_hexagon_session * sess, std::unordered_set<ggml_hexagon_shared_buffer *> & unmapped) {
         for (auto * sbuf : sess->buffers) {
@@ -2150,6 +2171,11 @@ void ggml_hexagon_session::mmap_buffers() {
     // and release idle buffers on demand.
     const bool lazy = this->mdev.sessions.empty() && opt_arch < 75;
     GGML_LOG_ERROR("HEXDBG mmap_buffers v1 lazy=%d candidates=%zu\n", (int) lazy, unmapped.size());
+    static bool s0_done = false;
+    if (!s0_done) {
+        s0_done = true;
+        GGML_LOG_ERROR("HEXDBG S0 maxmap before any model mapping: %zu MiB\n", hexdbg_maxmap(this));
+    }
 
     std::vector<ggml_hexagon_shared_buffer *> sorted;
     for (auto * sbuf : unmapped) {
@@ -2188,18 +2214,29 @@ void ggml_hexagon_session::mmap_buffers() {
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
         if (sbuf->mmap(true)) { GGML_LOG_ERROR("HEXDBG retry1 OK\n"); continue; }
         GGML_LOG_ERROR("HEXDBG retry1 FAILED, unmapping ALL unpinned (diagnostic)\n");
+        std::vector<ggml_hexagon_shared_buffer *> was;
+        size_t was_bytes = 0;
         for (auto * b : this->buffers) {
             if (b == sbuf || !b->mapped || b->pinned) continue;
+            was.push_back(b);
+            was_bytes += b->size();
             b->unmap();
         }
-        for (size_t mib : {1, 16, 64, 128, 217}) {
-            try {
-                ggml_hexagon_shared_buffer probe(this, mib * 1024 * 1024 - 8192);
-                GGML_LOG_ERROR("HEXDBG probe %zu MiB: %s\n", mib, probe.mmap(true) ? "OK" : "FAILED");
-            } catch (const std::exception & e) {
-                GGML_LOG_ERROR("HEXDBG probe %zu MiB: alloc threw %s\n", mib, e.what());
-            }
+        GGML_LOG_ERROR("HEXDBG S1 after unmap-all (%zu buffers, %zu bytes): maxmap %zu MiB\n",
+                       was.size(), was_bytes, hexdbg_maxmap(this));
+        const int pe = htp_iface_munmap(this->handle, (uint32_t) -1);
+        GGML_LOG_ERROR("HEXDBG DSP poke (unmap all) -> 0x%x : maxmap %zu MiB\n", (unsigned) pe, hexdbg_maxmap(this));
+
+        std::sort(was.begin(), was.end(), [](auto * a, auto * b) { return a->size() > b->size(); });
+        size_t ok_n = 0, ok_b = 0;
+        g_hexdbg_quiet = true;
+        for (auto * b : was) {
+            if (b->mmap(true)) { ok_n++; ok_b += b->size(); }
         }
+        for (auto * b : was) { b->unmap(); }
+        g_hexdbg_quiet = false;
+        GGML_LOG_ERROR("HEXDBG remap test: %zu of %zu buffers OK, %zu of %zu bytes\n", ok_n, was.size(), ok_b, was_bytes);
+
         const bool ok = sbuf->mmap(true);
         GGML_LOG_ERROR("HEXDBG retry2 %s, mapped now %zu\n", ok ? "OK" : "FAILED", (size_t) g_hexdbg_mapped);
         if (!ok) { sbuf->mmap(); }   // throws as before
