@@ -140,7 +140,8 @@ size_t opt_mbuf_total  = 0;                        // total buffer space limit (
 // the op batch that needs them.  Configured with GGML_HEXAGON_STREAM=<resident MiB>[,<ring slots>]
 size_t opt_stream_resident = 0;   // resident weight budget in bytes, 0 = streaming disabled
 int    opt_stream_slots    = 4;   // number of ring slots (an op batch uses at most half of them)
-int    opt_stream_clean    = 1;   // CPU dcache clean after a copy into a slot: 0 = off, 1 = whole copy, 2 = last 32 MiB only
+int    opt_stream_clean    = 1;   // CPU dcache clean after a copy into a slot: 0 = off, 1 = whole copy, 2 = last 8 MiB of every thread chunk
+int    opt_stream_threads  = 3;   // threads used to copy a buffer into a ring slot
 
 int    opt_mm_select     = 3; // 3 = W8A8 INT HMX -> FP16 HMX -> HVX -> CPU (default), 2 = FP16 HMX -> HVX -> CPU, 1 = HVX -> CPU, 0 = CPU
 int    opt_mm_fwht       = 1; // 0 = off, 1 = auto (default, Q6_K/Q8_0/F8_E4M3), 2 = always enable online block-32 FWHT in W8A8 HMX matmul
@@ -366,6 +367,8 @@ struct ggml_hexagon_session {
     uint64_t               stream_gen      = 1;            // generation of the op batch being built
     uint64_t               stream_bytes    = 0;            // bytes copied into slots (statistics)
     uint64_t               stream_copies   = 0;
+    uint64_t               stream_copy_ns  = 0;            // time spent copying into slots
+    uint64_t               stream_wait_ns  = 0;            // time spent waiting for the DSP to release a slot
 
     void                         stream_note_buffer(ggml_hexagon_shared_buffer * sbuf);
     void                         stream_forget(ggml_hexagon_shared_buffer * sbuf);
@@ -475,6 +478,36 @@ static inline void hex_clean_dcache(const void * addr, size_t size) {
     GGML_UNUSED(addr);
     GGML_UNUSED(size);
 #endif
+}
+
+// Copy a streamed buffer into a ring slot using several threads (the copy is memory bound, one core cannot saturate DRAM).
+static void hex_stream_copy(uint8_t * dst, const uint8_t * src, size_t n) {
+    const int    nt    = (n >= (8ul << 20)) ? std::max(1, opt_stream_threads) : 1;
+    const size_t chunk = ((n / (size_t) nt) + 4095) & ~(size_t) 4095;
+
+    auto work = [&](int i) {
+        const size_t off = (size_t) i * chunk;
+        if (off >= n) {
+            return;
+        }
+        const size_t len = std::min(chunk, n - off);
+        memcpy(dst + off, src + off, len);
+        if (opt_stream_clean == 1) {
+            hex_clean_dcache(dst + off, len);
+        } else if (opt_stream_clean == 2) {
+            const size_t tail = std::min<size_t>(len, 8ul << 20);
+            hex_clean_dcache(dst + off + (len - tail), tail);
+        }
+    };
+
+    std::vector<std::thread> workers;
+    for (int i = 1; i < nt; i++) {
+        workers.emplace_back(work, i);
+    }
+    work(0);
+    for (auto & w : workers) {
+        w.join();
+    }
 }
 
 struct ggml_hexagon_rpcmem_block {
@@ -2394,20 +2427,19 @@ ggml_hexagon_shared_buffer * ggml_hexagon_session::stream_acquire(ggml_hexagon_s
     }
 
     // the DSP must be done with the previous contents
+    const auto t_wait = std::chrono::steady_clock::now();
     while (this->batch_rsp_seq.load() < victim->last_seq && this->last_error <= HTP_STATUS_OK) {
         flush_pending(false);
     }
+    const auto t_copy = std::chrono::steady_clock::now();
 
     uint8_t *    dst = victim->sbuf->base();
     const size_t n   = std::min(sbuf->size(), victim->sbuf->size());
-    memcpy(dst, sbuf->base(), n);
+    hex_stream_copy(dst, sbuf->base(), n);
 
-    if (opt_stream_clean == 1) {
-        hex_clean_dcache(dst, n);
-    } else if (opt_stream_clean == 2) {
-        const size_t tail = std::min<size_t>(n, 32ul * 1024 * 1024);
-        hex_clean_dcache(dst + (n - tail), tail);
-    }
+    const auto t_done = std::chrono::steady_clock::now();
+    this->stream_wait_ns += (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(t_copy - t_wait).count();
+    this->stream_copy_ns += (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(t_done - t_copy).count();
 
     victim->owner    = sbuf;
     victim->gen      = this->stream_gen;
@@ -2800,6 +2832,14 @@ void ggml_hexagon_session::release() noexcept(true) {
         this->fence_buf = nullptr;
     }
 
+    if (this->stream_copies > 0) {
+        const double copy_ms = (double) this->stream_copy_ns / 1e6;
+        const double wait_ms = (double) this->stream_wait_ns / 1e6;
+        const double gbps    = copy_ms > 0.0 ? ((double) this->stream_bytes / 1e9) / (copy_ms / 1e3) : 0.0;
+        GGML_LOG_WARN("ggml-hex: %s weight streaming stats: %llu copies, %.0f MiB, copy %.0f ms (%.2f GB/s), waiting for the DSP %.0f ms\n",
+                      c_name(), (unsigned long long) this->stream_copies, (double) this->stream_bytes / (1024.0 * 1024.0),
+                      copy_ms, gbps, wait_ms);
+    }
     for (auto & slot : this->ring) {
         delete slot.sbuf;
     }
@@ -4075,6 +4115,9 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     }
     if (const char * s = getenv("GGML_HEXAGON_STREAM_CLEAN")) {
         opt_stream_clean = atoi(s);
+    }
+    if (const char * s = getenv("GGML_HEXAGON_STREAM_THREADS")) {
+        opt_stream_threads = std::max(1, std::min(8, atoi(s)));
     }
 
     // Parse device configuration
