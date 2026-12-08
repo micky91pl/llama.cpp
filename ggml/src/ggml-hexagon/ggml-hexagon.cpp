@@ -150,6 +150,11 @@ int    opt_stream_threads  = 3;   // threads used to copy a buffer into a ring s
 // GGML_HEXAGON_STREAM_DIR=<dir> sets the directory (default $TMPDIR, then /data/local/tmp).
 int         opt_stream_file = 1;
 std::string opt_stream_dir;
+// When a weight allocation has to stream, its buffers are re-planned with this smaller maximum size
+// (GGML_HEXAGON_STREAM_UNIT, 0 = keep the static buffer size). Smaller streamed buffers mean smaller ring slots,
+// which leaves more of the 32-bit mapping window for resident weights. 128 MiB - 4 KiB keeps data + guard page
+// at exactly 128 MiB (mappings are rounded up to a power of two on v73).
+size_t      opt_stream_unit = 128ul * 1024 * 1024 - 4096;
 
 int    opt_mm_select     = 3; // 3 = W8A8 INT HMX -> FP16 HMX -> HVX -> CPU (default), 2 = FP16 HMX -> HVX -> CPU, 1 = HVX -> CPU, 0 = CPU
 int    opt_mm_fwht       = 1; // 0 = off, 1 = auto (default, Q6_K/Q8_0/F8_E4M3), 2 = always enable online block-32 FWHT in W8A8 HMX matmul
@@ -1253,11 +1258,11 @@ static bool ggml_hexagon_tensor_layer(const struct ggml_tensor * t, int & kind, 
 }
 
 static ggml_backend_hexagon_alloc_buffer_n_plan_t ggml_backend_hexagon_alloc_buffer_n_plan(
-        ggml_backend_buffer_type_t buft, struct ggml_tensor ** tensors, int n_tensors) {
+        ggml_backend_buffer_type_t buft, struct ggml_tensor ** tensors, int n_tensors, size_t max_size_override = 0) {
     ggml_backend_hexagon_alloc_buffer_n_plan_t plan;
 
     const size_t alignment = ggml_backend_buft_get_alignment(buft);
-    const size_t max_size  = opt_mbuf_static > 0 ? opt_mbuf_static : SIZE_MAX;
+    const size_t max_size  = max_size_override > 0 ? max_size_override : (opt_mbuf_static > 0 ? opt_mbuf_static : SIZE_MAX);
 
     std::vector<ggml_backend_hexagon_alloc_unit> units;
 
@@ -1351,7 +1356,7 @@ static ggml_backend_buffer_t ggml_backend_hexagon_buffer_type_alloc_streamed_buf
 
 static ggml_backend_buffer_t ggml_backend_hexagon_buffer_type_alloc_buffer_n(
         ggml_backend_buffer_type_t buft, struct ggml_tensor ** tensors, int n_tensors) {
-    const ggml_backend_hexagon_alloc_buffer_n_plan_t plan = ggml_backend_hexagon_alloc_buffer_n_plan(buft, tensors, n_tensors);
+    ggml_backend_hexagon_alloc_buffer_n_plan_t plan = ggml_backend_hexagon_alloc_buffer_n_plan(buft, tensors, n_tensors);
 
     // Weight streaming: decide which plan items stay resident (registered with FastRPC) and which are streamed.
     std::vector<bool> streamed(plan.size(), false);
@@ -1360,9 +1365,11 @@ static ggml_backend_buffer_t ggml_backend_hexagon_buffer_type_alloc_buffer_n(
         auto * sess = bctx->dev_ctx->session();
 
         if (buft == &bctx->dev_ctx->buffer_type && sess->mdev.sessions.empty()) {
+            size_t plan_max = opt_mbuf_static > 0 ? opt_mbuf_static : SIZE_MAX;
+
             // an item is streamable when it only holds layer weights (blk.N.*) and fits into a ring slot
             auto item_streamable = [&](const ggml_backend_hexagon_alloc_buffer_n_plan_item & item) -> bool {
-                if (item.size > opt_mbuf_static) {
+                if (item.size > plan_max) {
                     return false;
                 }
                 bool any = false;
@@ -1389,36 +1396,64 @@ static ggml_backend_buffer_t ggml_backend_hexagon_buffer_type_alloc_buffer_n(
                 return key;
             };
 
-            size_t mandatory = 0;
-            std::vector<size_t> cand;
+            size_t resident    = 0;
+            size_t n_resident  = 0;
+            size_t n_streamed  = 0;
+            size_t streamed_sz = 0;
+
+            // fills `streamed` for the current plan: resident items from the first layer on, within the budget
+            auto decide = [&]() {
+                streamed.assign(plan.size(), false);
+                size_t mandatory = 0;
+                std::vector<size_t> cand;
+                for (size_t i = 0; i < plan.size(); i++) {
+                    if (item_streamable(plan[i])) {
+                        cand.push_back(i);
+                    } else {
+                        mandatory += plan[i].size;
+                    }
+                }
+                std::stable_sort(cand.begin(), cand.end(), [&](size_t a, size_t b) {
+                    return item_key(plan[a]) < item_key(plan[b]);
+                });
+
+                resident    = mandatory;
+                n_resident  = plan.size() - cand.size();
+                n_streamed  = 0;
+                streamed_sz = 0;
+                for (size_t i : cand) {
+                    if (resident + plan[i].size <= opt_stream_resident) {
+                        resident += plan[i].size;
+                        n_resident++;
+                    } else {
+                        streamed[i] = true;
+                        n_streamed++;
+                        streamed_sz += plan[i].size;
+                    }
+                }
+            };
+
+            decide();
+
+            // Something has to stream: re-plan with smaller buffers so that the ring slots (sized by the largest
+            // streamed buffer) take less of the mapping window, then decide again with the same budget.
+            if (n_streamed > 0 && opt_stream_unit > 0 && opt_stream_unit < plan_max) {
+                plan_max = opt_stream_unit;
+                plan     = ggml_backend_hexagon_alloc_buffer_n_plan(buft, tensors, n_tensors, plan_max);
+                decide();
+            }
+
+            size_t max_streamed = 0;
             for (size_t i = 0; i < plan.size(); i++) {
-                if (item_streamable(plan[i])) {
-                    cand.push_back(i);
-                } else {
-                    mandatory += plan[i].size;
-                }
-            }
-            std::stable_sort(cand.begin(), cand.end(), [&](size_t a, size_t b) {
-                return item_key(plan[a]) < item_key(plan[b]);
-            });
-
-            size_t resident     = mandatory;
-            size_t n_resident   = plan.size() - cand.size();
-            size_t n_streamed   = 0;
-            size_t streamed_sz  = 0;
-            for (size_t i : cand) {
-                if (resident + plan[i].size <= opt_stream_resident) {
-                    resident += plan[i].size;
-                    n_resident++;
-                } else {
-                    streamed[i] = true;
-                    n_streamed++;
-                    streamed_sz += plan[i].size;
+                if (streamed[i]) {
+                    max_streamed = std::max(max_streamed, plan[i].size);
                 }
             }
 
-            GGML_LOG_WARN("ggml-hex: weight streaming: %zu buffers resident (%zu MiB), %zu buffers streamed (%zu MiB)\n",
-                          n_resident, resident / (1024 * 1024), n_streamed, streamed_sz / (1024 * 1024));
+            GGML_LOG_WARN("ggml-hex: weight streaming: %zu buffers resident (%zu MiB), %zu buffers streamed (%zu MiB), "
+                          "buffer limit %zu MiB, largest streamed %zu MiB\n",
+                          n_resident, resident / (1024 * 1024), n_streamed, streamed_sz / (1024 * 1024),
+                          (plan_max == SIZE_MAX ? 0 : (plan_max + 4096) / (1024 * 1024)), max_streamed / (1024 * 1024));
         }
     }
 
@@ -1824,7 +1859,7 @@ struct ggml_hexagon_opbatch {
                 if (n_seen_streamed < HTP_OP_MAX_BUFS) {
                     seen_streamed[n_seen_streamed++] = sbuf;
                 }
-                extra_vmem   += sess->stream_max_size + 4096;
+                extra_vmem   += sess->stream_max_size;
                 extra_bufs   += 1;
                 extra_stream += 1;
                 return;
@@ -2467,7 +2502,9 @@ ggml_hexagon_shared_buffer * ggml_hexagon_session::stream_acquire(ggml_hexagon_s
         for (int i = 0; i < n_slots; i++) {
             ring_slot slot;
             try {
-                slot.sbuf = new ggml_hexagon_shared_buffer(this, this->stream_max_size, false, false);
+                // stream_max_size already includes the 4K guard page of the streamed buffer; the slot adds its own
+                // guard, so pass the data size to keep the slot exactly as large as the buffers it holds
+                slot.sbuf = new ggml_hexagon_shared_buffer(this, this->stream_max_size - 4096, false, false);
                 slot.sbuf->mmap();
             } catch (const std::exception & exc) {
                 GGML_ABORT("ggml-hex: %s failed to create weight ring slot %d (%zu bytes): %s "
@@ -2477,7 +2514,7 @@ ggml_hexagon_shared_buffer * ggml_hexagon_session::stream_acquire(ggml_hexagon_s
             this->ring.push_back(slot);
         }
         GGML_LOG_WARN("ggml-hex: %s weight ring: %d slots x %zu MiB\n", c_name(), n_slots,
-                      (this->stream_max_size + 4096) / (1024 * 1024));
+                      this->stream_max_size / (1024 * 1024));
     }
 
     // already in a slot
@@ -4201,6 +4238,11 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     }
     if (const char * s = getenv("GGML_HEXAGON_STREAM_DIR")) {
         opt_stream_dir = s;
+    }
+    if (const char * s = getenv("GGML_HEXAGON_STREAM_UNIT")) {
+        // GGML_HEXAGON_STREAM_UNIT=<MiB> : size of a mapping (data + guard) for streamed allocations, 0 = off
+        const size_t v = parse_size(s);
+        opt_stream_unit = v > 4096 ? v - 4096 : 0;
     }
 
     // Parse device configuration
