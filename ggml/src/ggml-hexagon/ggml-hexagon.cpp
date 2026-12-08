@@ -37,6 +37,8 @@
 #else
 #    include <semaphore.h>
 #    include <unistd.h>
+#    include <fcntl.h>
+#    include <sys/mman.h>
 #endif
 
 #pragma clang diagnostic ignored "-Wnested-anon-types"
@@ -142,6 +144,12 @@ size_t opt_stream_resident = 0;   // resident weight budget in bytes, 0 = stream
 int    opt_stream_slots    = 4;   // number of ring slots (an op batch uses at most half of them)
 int    opt_stream_clean    = 1;   // CPU dcache clean after a copy into a slot: 0 = off, 1 = whole copy, 2 = last 8 MiB of every thread chunk
 int    opt_stream_threads  = 3;   // threads used to copy a buffer into a ring slot
+// Streamed weights are kept in a file-backed shared mapping (an unlinked temporary file) instead of anonymous memory:
+// the pages are page cache, so under memory pressure the kernel can write them out and drop them instead of
+// swapping or killing the process.  GGML_HEXAGON_STREAM_FILE=0 restores anonymous memory,
+// GGML_HEXAGON_STREAM_DIR=<dir> sets the directory (default $TMPDIR, then /data/local/tmp).
+int         opt_stream_file = 1;
+std::string opt_stream_dir;
 
 int    opt_mm_select     = 3; // 3 = W8A8 INT HMX -> FP16 HMX -> HVX -> CPU (default), 2 = FP16 HMX -> HVX -> CPU, 1 = HVX -> CPU, 0 = CPU
 int    opt_mm_fwht       = 1; // 0 = off, 1 = auto (default, Q6_K/Q8_0/F8_E4M3), 2 = always enable online block-32 FWHT in W8A8 HMX matmul
@@ -511,16 +519,81 @@ static void hex_stream_copy(uint8_t * dst, const uint8_t * src, size_t n) {
 }
 
 struct ggml_hexagon_rpcmem_block {
-    uint8_t * base  = nullptr;
-    int       fd    = -1;
-    size_t    size  = 0;
-    bool      plain = false;   // plain host memory (no fd), used for streamed weights
+    uint8_t * base        = nullptr;
+    int       fd          = -1;
+    size_t    size        = 0;
+    bool      plain       = false;   // plain host memory (no fd), used for streamed weights
+    bool      file_backed = false;   // plain memory is a shared mapping of an unlinked temporary file
 
     std::unordered_set<ggml_hexagon_session *> clones;
+
+    // Map `size` bytes of an unlinked temporary file. Returns nullptr (with a warning) if that is not possible.
+    static uint8_t * map_temp_file(size_t size) {
+#ifndef _WIN32
+        static std::atomic<bool> warned{false};
+        static std::atomic<bool> announced{false};
+
+        std::string dir = opt_stream_dir;
+        if (dir.empty()) {
+            const char * tmp = getenv("TMPDIR");
+            dir = (tmp && tmp[0]) ? tmp : "/data/local/tmp";
+        }
+        std::string path = dir + "/ggml-hex-stream-XXXXXX";
+        std::vector<char> tmpl(path.begin(), path.end());
+        tmpl.push_back('\0');
+
+        const char * what = nullptr;
+        int          err  = 0;
+        void *       p    = MAP_FAILED;
+
+        int fd = mkstemp(tmpl.data());
+        if (fd < 0) {
+            what = "mkstemp";
+            err  = errno;
+        } else {
+            unlink(tmpl.data());   // the file disappears with the last reference (also on a crash)
+            // reserve the blocks up front: a sparse file could fail with SIGBUS on a full disk
+            err = posix_fallocate(fd, 0, (off_t) size);
+            if (err != 0) {
+                what = "posix_fallocate";
+            } else {
+                p = ::mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+                if (p == MAP_FAILED) {
+                    what = "mmap";
+                    err  = errno;
+                }
+            }
+            close(fd);   // the mapping keeps the file alive
+        }
+
+        if (p == MAP_FAILED) {
+            if (!warned.exchange(true)) {
+                GGML_LOG_WARN("ggml-hex: streamed weights: file-backed memory in %s not available (%s: %s), "
+                              "using anonymous memory\n", dir.c_str(), what, strerror(err));
+            }
+            return nullptr;
+        }
+        if (!announced.exchange(true)) {
+            GGML_LOG_WARN("ggml-hex: streamed weights: file-backed memory in %s (reclaimable page cache)\n", dir.c_str());
+        }
+        return (uint8_t *) p;
+#else
+        GGML_UNUSED(size);
+        return nullptr;
+#endif
+    }
 
     ggml_hexagon_rpcmem_block(size_t size, bool plain = false) {
         this->plain = plain;
         if (plain) {
+            if (opt_stream_file) {
+                base = map_temp_file(size);
+                if (base) {
+                    file_backed = true;
+                    this->size  = size;
+                    return;
+                }
+            }
             void * p = nullptr;
             if (posix_memalign(&p, 4096, size) != 0 || !p) {
                 throw std::runtime_error("ggml-hex: host memory allocation failed");
@@ -543,7 +616,11 @@ struct ggml_hexagon_rpcmem_block {
 
     ~ggml_hexagon_rpcmem_block() {
         if (base) {
-            if (plain) {
+            if (file_backed) {
+#ifndef _WIN32
+                ::munmap(base, size);
+#endif
+            } else if (plain) {
                 ::free(base);
             } else {
                 rpcmem_free(base);
@@ -4118,6 +4195,12 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     }
     if (const char * s = getenv("GGML_HEXAGON_STREAM_THREADS")) {
         opt_stream_threads = std::max(1, std::min(8, atoi(s)));
+    }
+    if (const char * s = getenv("GGML_HEXAGON_STREAM_FILE")) {
+        opt_stream_file = atoi(s) != 0;
+    }
+    if (const char * s = getenv("GGML_HEXAGON_STREAM_DIR")) {
+        opt_stream_dir = s;
     }
 
     // Parse device configuration
