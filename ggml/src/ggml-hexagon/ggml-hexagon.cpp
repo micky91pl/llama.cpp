@@ -4431,9 +4431,19 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     }
 
 #if defined(__ANDROID__)
-    if (opt_arch < 75) {
-        opt_ndev = 1;
-        GGML_LOG_WARN("ggml-hex: forcing ndev to 1 for SoCs archs lower than v75.\n");
+    // GGML_HEXAGON_ALLOW_MULTI=1 skips this limit, to test whether this device's FastRPC can open more sessions
+    // (each session is a separate DSP process with its own buffer mapping window)
+    {
+        const char * str_allow_multi = getenv("GGML_HEXAGON_ALLOW_MULTI");
+        const bool   allow_multi     = str_allow_multi && atoi(str_allow_multi) != 0;
+        if (opt_arch < 75 && opt_ndev > 1) {
+            if (allow_multi) {
+                GGML_LOG_WARN("ggml-hex: %zu sessions on v%d (GGML_HEXAGON_ALLOW_MULTI=1, experimental)\n", opt_ndev, (int) opt_arch);
+            } else {
+                opt_ndev = 1;
+                GGML_LOG_WARN("ggml-hex: forcing ndev to 1 for SoCs archs lower than v75 (GGML_HEXAGON_ALLOW_MULTI=1 to override).\n");
+            }
+        }
     }
 #endif
 
