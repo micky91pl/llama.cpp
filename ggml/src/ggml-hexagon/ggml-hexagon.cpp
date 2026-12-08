@@ -158,6 +158,7 @@ size_t      opt_stream_unit = 128ul * 1024 * 1024 - 4096;
 
 int    opt_mm_select     = 3; // 3 = W8A8 INT HMX -> FP16 HMX -> HVX -> CPU (default), 2 = FP16 HMX -> HVX -> CPU, 1 = HVX -> CPU, 0 = CPU
 int    opt_mm_fwht       = 1; // 0 = off, 1 = auto (default, Q6_K/Q8_0/F8_E4M3), 2 = always enable online block-32 FWHT in W8A8 HMX matmul
+int    opt_hmx_f16       = -1; // FP16 HMX kernels (matmul, flash attention): -1 = auto (off on Android v73), 0 = off, 1 = on
 int    opt_fa_select     = 3; // 3 = INT HMX W8A8 (default) -> FP16 HMX -> HVX -> CPU, 2 = FP16 HMX -> HVX -> CPU, 1 = HVX -> CPU, 0 = CPU
 int    opt_fa_split      = 1; // 1 = head-split + team-split when n_kv_heads < N_cores (default), 0 = off
 int    opt_li_select     = 2; // 2 = HMX -> HVX, 1 = HVX, 0 = CPU (unsupported)
@@ -4454,7 +4455,23 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
     for (size_t i = 0; i < opt_ndev; i++) {
         total_sessions += opt_device_configs[i].mdev_group.size();
     }
-    if (!str_fa_select && hw_arch == 73 && total_sessions > 1) {
+    // FP16 HMX kernels gave wrong results on an Android v73 device (Snapdragon 7+ Gen 3, 2026-12-08: FA_SELECT=2,
+    // MM_SELECT=2 and flash attention with F16 KV), while INT8 W8A8 HMX kernels are correct. Keep them off there by default.
+    {
+        const char * str_hmx_f16 = getenv("GGML_HEXAGON_HMX_F16");
+        if (str_hmx_f16 && str_hmx_f16[0] != '\0') {
+            opt_hmx_f16 = atoi(str_hmx_f16) != 0;
+        } else {
+#if defined(__ANDROID__)
+            opt_hmx_f16 = (hw_arch == 73) ? 0 : 1;
+#else
+            opt_hmx_f16 = 1;
+#endif
+        }
+        GGML_LOG_INFO("ggml-hex: FP16 HMX kernels %s\n", opt_hmx_f16 ? "enabled" : "disabled (GGML_HEXAGON_HMX_F16=1 to enable)");
+    }
+
+    if (!str_fa_select && hw_arch == 73 && total_sessions > 1 && opt_hmx_f16) {
         opt_fa_select = 2;
         GGML_LOG_INFO("ggml-hex: defaulting FA_SELECT=2 on multi-session v73 hardware\n");
     }
