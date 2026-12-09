@@ -480,6 +480,9 @@ static bool htp_kparams_solve_flash_attn(
             if (use_w8a8 && (opt_fa_opt & 2)) {
                 kparams->flags |= HTP_FA_FLAG_SFM_KPREP;
             }
+            if (use_w8a8 && (opt_fa_opt & 4)) {
+                kparams->flags |= HTP_FA_FLAG_Q4_PACKED;
+            }
             lp.n_hvx                      = kparams->n_hvx;
             lp.pipeline                   = pipeline;
             kparams->vtcm_size            = hmx_fa_compute_vtcm_usage(&lp);
