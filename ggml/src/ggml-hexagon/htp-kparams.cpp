@@ -263,8 +263,8 @@ static bool htp_flash_attn_is_hmx_eligible(
         return false;
     }
 
-    if ((k->type != GGML_TYPE_F16 && k->type != GGML_TYPE_Q8_0) ||
-        (v->type != GGML_TYPE_F16 && v->type != GGML_TYPE_Q8_0)) {
+    if ((k->type != GGML_TYPE_F16 && k->type != GGML_TYPE_Q8_0 && k->type != GGML_TYPE_Q4_0) ||
+        (v->type != GGML_TYPE_F16 && v->type != GGML_TYPE_Q8_0 && v->type != GGML_TYPE_Q4_0)) {
         return false;
     }
 
@@ -273,6 +273,11 @@ static bool htp_flash_attn_is_hmx_eligible(
 
     if (DK % 8 != 0 || DV % 8 != 0) {
         return false;
+    }
+
+    // Q4_0 K/V is only handled by the INT8 (W8A8) HMX kernels, which also run decode (no HVX Q4_0 path)
+    if (k->type == GGML_TYPE_Q4_0 || v->type == GGML_TYPE_Q4_0) {
+        return opt_fa_select >= 3;
     }
 
     GGML_UNUSED(sinks);
@@ -349,9 +354,15 @@ static bool htp_kparams_solve_flash_attn(
     const struct ggml_tensor * sinks = op->src[4];
     const struct ggml_tensor * dst   = op;
 
+    // Q4_0 K/V: INT8 HMX flash attention only, both K and V quantized (Q8_0 or Q4_0), head dims multiple of 32
+    const bool kv_q4 = (k->type == GGML_TYPE_Q4_0 || v->type == GGML_TYPE_Q4_0);
     if ((q->type != GGML_TYPE_F16 && q->type != GGML_TYPE_F32) ||
-        (k->type != GGML_TYPE_F16 && k->type != GGML_TYPE_Q8_0) ||
-        (v->type != GGML_TYPE_F16 && v->type != GGML_TYPE_Q8_0)) {
+        (k->type != GGML_TYPE_F16 && k->type != GGML_TYPE_Q8_0 && k->type != GGML_TYPE_Q4_0) ||
+        (v->type != GGML_TYPE_F16 && v->type != GGML_TYPE_Q8_0 && v->type != GGML_TYPE_Q4_0)) {
+        return false;
+    }
+    if (kv_q4 && (opt_fa_select < 3 || k->type == GGML_TYPE_F16 || v->type == GGML_TYPE_F16 ||
+                  q->ne[0] % 32 != 0 || v->ne[0] % 32 != 0)) {
         return false;
     }
     if (mask && mask->type != GGML_TYPE_F16) {
@@ -418,7 +429,9 @@ static bool htp_kparams_solve_flash_attn(
     if (htp_flash_attn_is_hmx_eligible(sess, q, k, v, sinks)) {
         const uint32_t DK_pad = hex_round_up(DK, 64);
         const uint32_t DV_pad = hex_round_up(DV, 64);
-        const bool use_w8a8 = (opt_fa_select >= 3 && k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q8_0 &&
+        const bool use_w8a8 = (opt_fa_select >= 3 &&
+                               (k->type == GGML_TYPE_Q8_0 || k->type == GGML_TYPE_Q4_0) &&
+                               (v->type == GGML_TYPE_Q8_0 || v->type == GGML_TYPE_Q4_0) &&
                                DK % 32 == 0 && DV % 32 == 0 && DK <= 768);
         // FP16 HMX flash attention gives wrong results on some v73 devices: fall through to HVX unless allowed
         if (use_w8a8 || opt_hmx_f16) {
@@ -472,6 +485,11 @@ static bool htp_kparams_solve_flash_attn(
             return true;
         }
         } // use_w8a8 || opt_hmx_f16
+    }
+
+    // no HVX flash attention for Q4_0 K/V
+    if (kv_q4) {
+        return false;
     }
 
     const uint32_t n_kv_blocks = (k->ne[1] + 64 - 1) / 64;
@@ -2084,7 +2102,7 @@ static bool htp_kparams_solve_set_rows(
     const struct ggml_tensor * src1 = op->src[1];
     const struct ggml_tensor * dst  = op->src[2] ? op->src[2] : op;
 
-    if (dst->type == GGML_TYPE_Q8_0 && src0->ne[0] < 32) {
+    if ((dst->type == GGML_TYPE_Q8_0 || dst->type == GGML_TYPE_Q4_0) && (src0->ne[0] < 32 || src0->ne[0] % 32 != 0)) {
         return false;
     }
     if (src0->type != GGML_TYPE_F32 && src0->type != GGML_TYPE_F16) {
@@ -2093,7 +2111,8 @@ static bool htp_kparams_solve_set_rows(
     if (src1->type != GGML_TYPE_I32 && src1->type != GGML_TYPE_I64) {
         return false;
     }
-    if (dst->type != GGML_TYPE_F32 && dst->type != GGML_TYPE_F16 && dst->type != GGML_TYPE_Q8_0) {
+    if (dst->type != GGML_TYPE_F32 && dst->type != GGML_TYPE_F16 && dst->type != GGML_TYPE_Q8_0 &&
+        dst->type != GGML_TYPE_Q4_0) {
         return false;
     }
 
