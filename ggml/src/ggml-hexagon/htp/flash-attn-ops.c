@@ -131,6 +131,7 @@ struct hmx_fa_context {
     bool         is_w8a8;
     bool         fast_vprep;  // HTP_FA_FLAG_FAST_VPREP
     bool         sfm_kprep;   // HTP_FA_FLAG_SFM_KPREP
+    bool         q4_packed;   // HTP_FA_FLAG_Q4_PACKED
     uint32_t     n_hvx;
 
     // Op parameters
@@ -1591,7 +1592,9 @@ static void fa_w8a8_k_prep_thread(const htp_thread_t * th, unsigned int n, unsig
         uint8_t *       dst_wt    = (uint8_t *) factx->vtcm_k_tiles[buf_idx] + (size_t) ct * n_dot * HMX_W8A8_WT_TILE_SIZE;
         float *         dst_sc    = factx->vtcm_k_scales[buf_idx] + (size_t) ct * HMX_W8A8_TILE_N_COLS;
         HVX_Vector *    bias_out  = (HVX_Vector *) (factx->vtcm_k_bias[buf_idx] + (size_t) ct * 2 * HMX_W8A8_BIAS_BANK_SIZE);
-        if (factx->k->type == HTP_TYPE_Q4_0) {
+        if (factx->k->type == HTP_TYPE_Q4_0 && factx->q4_packed) {
+            hmx_fa_w8a8_k_prep_tile_q4_0_packed(k_raw, dst_wt, dst_sc, bias_out, valid_rows, n_dot, factx->k_raw_row_padded);
+        } else if (factx->k->type == HTP_TYPE_Q4_0) {
             hmx_fa_w8a8_k_prep_tile_q4_0(k_raw, dst_wt, dst_sc, bias_out, valid_rows, n_dot, factx->k_raw_row_padded);
         } else {
             hmx_fa_w8a8_k_prep_tile(k_raw, dst_wt, dst_sc, bias_out, valid_rows, n_dot, factx->k_raw_row_padded);
@@ -1743,7 +1746,9 @@ static void fa_w8a8_v_prep_thread(const htp_thread_t * th, unsigned int n, unsig
         float *         dst_sc   = factx->vtcm_v_scales[buf_idx] + (size_t) dv_tile * HMX_W8A8_TILE_N_COLS;
         HVX_Vector *    bias_out = (HVX_Vector *) (factx->vtcm_v_bias[buf_idx] + (size_t) dv_tile * 2 * HMX_W8A8_BIAS_BANK_SIZE);
         if (factx->fast_vprep) {
-            if (v_q4) {
+            if (v_q4 && factx->q4_packed) {
+                hmx_fa_w8a8_v_prep_tile_q4_0_fast_packed(v_base, dst_wt, dst_sc, bias_out, kv_rows, n_col_tiles, factx->v_raw_row_padded);
+            } else if (v_q4) {
                 hmx_fa_w8a8_v_prep_tile_q4_0_fast(v_base, dst_wt, dst_sc, bias_out, kv_rows, n_col_tiles, factx->v_raw_row_padded);
             } else {
                 hmx_fa_w8a8_v_prep_tile_fast(v_base, dst_wt, dst_sc, bias_out, kv_rows, n_col_tiles, factx->v_raw_row_padded);
@@ -4334,6 +4339,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
     factx.is_w8a8        = (kparams->kernel_type == HTP_FA_KERNEL_HMX_W8A8);
     factx.fast_vprep     = (kparams->flags & HTP_FA_FLAG_FAST_VPREP) != 0;
     factx.sfm_kprep      = (kparams->flags & HTP_FA_FLAG_SFM_KPREP) != 0;
+    factx.q4_packed      = (kparams->flags & HTP_FA_FLAG_Q4_PACKED) != 0;
     factx.mask_broadcast = (kparams->flags & HTP_FA_FLAG_MASK_BCAST) != 0;
     if (mask) {
         factx.src3_div2  = kparams->src3_div2;
