@@ -432,6 +432,24 @@ static inline HVX_Vector hmx_fa_w8a8_k_pack4_q4p(const uint8_t * p, size_t strid
     return hmx_fa_q4_0_expand_packed(Q6_V_lo_W(Q6_W_vshuff_VVR(p23, p01, -8)));
 }
 
+// Load 128 bytes starting at p via one ALIGNED load of the containing vector + rotate. Only the first
+// 128 - (p & 127) bytes are valid; used for the 16 nibble bytes of a q4_0 block (row starts are 128-aligned in
+// VTCM, the block offset is at most 3 * 18 + 2 = 56, so bytes 0..15 are always inside the loaded vector).
+static inline HVX_Vector hmx_fa_load_rot(const uint8_t * p) {
+    const uintptr_t a = (uintptr_t) p;
+    return Q6_V_vror_VR(*(const HVX_Vector *) (a & ~(uintptr_t) 127), (uint32_t) (a & 127));
+}
+
+static inline HVX_Vector hmx_fa_w8a8_k_pack4_q4pa(const uint8_t * p, size_t stride) {
+    HVX_Vector v0  = hmx_fa_load_rot(p + 0 * stride);
+    HVX_Vector v1  = hmx_fa_load_rot(p + 1 * stride);
+    HVX_Vector v2  = hmx_fa_load_rot(p + 2 * stride);
+    HVX_Vector v3  = hmx_fa_load_rot(p + 3 * stride);
+    HVX_Vector p01 = Q6_V_lo_W(Q6_W_vshuff_VVR(v1, v0, -4));
+    HVX_Vector p23 = Q6_V_lo_W(Q6_W_vshuff_VVR(v3, v2, -4));
+    return hmx_fa_q4_0_expand_packed(Q6_V_lo_W(Q6_W_vshuff_VVR(p23, p01, -8)));
+}
+
 static inline HVX_Vector hmx_fa_w8a8_k_pack4_q4(const uint8_t * p, size_t stride) {
     HVX_Vector v0  = hmx_fa_q4_0_expand(p + 0 * stride);
     HVX_Vector v1  = hmx_fa_q4_0_expand(p + 1 * stride);
@@ -490,7 +508,8 @@ static __attribute__((always_inline)) inline void hmx_fa_w8a8_k_prep_tile_impl(
         uint32_t n_dot,
         size_t k_raw_row_padded,
         const bool is_q4,
-        const bool packed) {
+        const bool packed,
+        const bool aligned) {
     const uint32_t blk = is_q4 ? 18 : 34;   // block_q4_0 / block_q8_0 size
 
     uint16_t off_l1[64] __attribute__((aligned(128)));
@@ -536,11 +555,11 @@ static __attribute__((always_inline)) inline void hmx_fa_w8a8_k_prep_tile_impl(
 
         HVX_Vector b0, b1, b4, b5;
         {
-            HVX_Vector     t0  = (is_q4 ? (packed ? hmx_fa_w8a8_k_pack4_q4p(qs_base +  0 * k_raw_row_padded, k_raw_row_padded) : hmx_fa_w8a8_k_pack4_q4(qs_base +  0 * k_raw_row_padded, k_raw_row_padded)) : hmx_fa_w8a8_k_pack4(qs_base +  0 * k_raw_row_padded, k_raw_row_padded));
-            HVX_Vector     t1  = (is_q4 ? (packed ? hmx_fa_w8a8_k_pack4_q4p(qs_base +  4 * k_raw_row_padded, k_raw_row_padded) : hmx_fa_w8a8_k_pack4_q4(qs_base +  4 * k_raw_row_padded, k_raw_row_padded)) : hmx_fa_w8a8_k_pack4(qs_base +  4 * k_raw_row_padded, k_raw_row_padded));
+            HVX_Vector     t0  = (is_q4 ? (packed ? (aligned ? hmx_fa_w8a8_k_pack4_q4pa(qs_base +  0 * k_raw_row_padded, k_raw_row_padded) : hmx_fa_w8a8_k_pack4_q4p(qs_base +  0 * k_raw_row_padded, k_raw_row_padded)) : hmx_fa_w8a8_k_pack4_q4(qs_base +  0 * k_raw_row_padded, k_raw_row_padded)) : hmx_fa_w8a8_k_pack4(qs_base +  0 * k_raw_row_padded, k_raw_row_padded));
+            HVX_Vector     t1  = (is_q4 ? (packed ? (aligned ? hmx_fa_w8a8_k_pack4_q4pa(qs_base +  4 * k_raw_row_padded, k_raw_row_padded) : hmx_fa_w8a8_k_pack4_q4p(qs_base +  4 * k_raw_row_padded, k_raw_row_padded)) : hmx_fa_w8a8_k_pack4_q4(qs_base +  4 * k_raw_row_padded, k_raw_row_padded)) : hmx_fa_w8a8_k_pack4(qs_base +  4 * k_raw_row_padded, k_raw_row_padded));
             HVX_VectorPair w01 = Q6_W_vshuff_VVR(t1, t0, -16);
-            HVX_Vector     t2  = (is_q4 ? (packed ? hmx_fa_w8a8_k_pack4_q4p(qs_base +  8 * k_raw_row_padded, k_raw_row_padded) : hmx_fa_w8a8_k_pack4_q4(qs_base +  8 * k_raw_row_padded, k_raw_row_padded)) : hmx_fa_w8a8_k_pack4(qs_base +  8 * k_raw_row_padded, k_raw_row_padded));
-            HVX_Vector     t3  = (is_q4 ? (packed ? hmx_fa_w8a8_k_pack4_q4p(qs_base + 12 * k_raw_row_padded, k_raw_row_padded) : hmx_fa_w8a8_k_pack4_q4(qs_base + 12 * k_raw_row_padded, k_raw_row_padded)) : hmx_fa_w8a8_k_pack4(qs_base + 12 * k_raw_row_padded, k_raw_row_padded));
+            HVX_Vector     t2  = (is_q4 ? (packed ? (aligned ? hmx_fa_w8a8_k_pack4_q4pa(qs_base +  8 * k_raw_row_padded, k_raw_row_padded) : hmx_fa_w8a8_k_pack4_q4p(qs_base +  8 * k_raw_row_padded, k_raw_row_padded)) : hmx_fa_w8a8_k_pack4_q4(qs_base +  8 * k_raw_row_padded, k_raw_row_padded)) : hmx_fa_w8a8_k_pack4(qs_base +  8 * k_raw_row_padded, k_raw_row_padded));
+            HVX_Vector     t3  = (is_q4 ? (packed ? (aligned ? hmx_fa_w8a8_k_pack4_q4pa(qs_base + 12 * k_raw_row_padded, k_raw_row_padded) : hmx_fa_w8a8_k_pack4_q4p(qs_base + 12 * k_raw_row_padded, k_raw_row_padded)) : hmx_fa_w8a8_k_pack4_q4(qs_base + 12 * k_raw_row_padded, k_raw_row_padded)) : hmx_fa_w8a8_k_pack4(qs_base + 12 * k_raw_row_padded, k_raw_row_padded));
             HVX_VectorPair w23 = Q6_W_vshuff_VVR(t3, t2, -16);
 
             HVX_VectorPair u0 = Q6_W_vshuff_VVR(Q6_V_lo_W(w23), Q6_V_lo_W(w01), -32);
@@ -552,11 +571,11 @@ static __attribute__((always_inline)) inline void hmx_fa_w8a8_k_prep_tile_impl(
         }
 
         {
-            HVX_Vector     t4  = (is_q4 ? (packed ? hmx_fa_w8a8_k_pack4_q4p(qs_base + 16 * k_raw_row_padded, k_raw_row_padded) : hmx_fa_w8a8_k_pack4_q4(qs_base + 16 * k_raw_row_padded, k_raw_row_padded)) : hmx_fa_w8a8_k_pack4(qs_base + 16 * k_raw_row_padded, k_raw_row_padded));
-            HVX_Vector     t5  = (is_q4 ? (packed ? hmx_fa_w8a8_k_pack4_q4p(qs_base + 20 * k_raw_row_padded, k_raw_row_padded) : hmx_fa_w8a8_k_pack4_q4(qs_base + 20 * k_raw_row_padded, k_raw_row_padded)) : hmx_fa_w8a8_k_pack4(qs_base + 20 * k_raw_row_padded, k_raw_row_padded));
+            HVX_Vector     t4  = (is_q4 ? (packed ? (aligned ? hmx_fa_w8a8_k_pack4_q4pa(qs_base + 16 * k_raw_row_padded, k_raw_row_padded) : hmx_fa_w8a8_k_pack4_q4p(qs_base + 16 * k_raw_row_padded, k_raw_row_padded)) : hmx_fa_w8a8_k_pack4_q4(qs_base + 16 * k_raw_row_padded, k_raw_row_padded)) : hmx_fa_w8a8_k_pack4(qs_base + 16 * k_raw_row_padded, k_raw_row_padded));
+            HVX_Vector     t5  = (is_q4 ? (packed ? (aligned ? hmx_fa_w8a8_k_pack4_q4pa(qs_base + 20 * k_raw_row_padded, k_raw_row_padded) : hmx_fa_w8a8_k_pack4_q4p(qs_base + 20 * k_raw_row_padded, k_raw_row_padded)) : hmx_fa_w8a8_k_pack4_q4(qs_base + 20 * k_raw_row_padded, k_raw_row_padded)) : hmx_fa_w8a8_k_pack4(qs_base + 20 * k_raw_row_padded, k_raw_row_padded));
             HVX_VectorPair w45 = Q6_W_vshuff_VVR(t5, t4, -16);
-            HVX_Vector     t6  = (is_q4 ? (packed ? hmx_fa_w8a8_k_pack4_q4p(qs_base + 24 * k_raw_row_padded, k_raw_row_padded) : hmx_fa_w8a8_k_pack4_q4(qs_base + 24 * k_raw_row_padded, k_raw_row_padded)) : hmx_fa_w8a8_k_pack4(qs_base + 24 * k_raw_row_padded, k_raw_row_padded));
-            HVX_Vector     t7  = (is_q4 ? (packed ? hmx_fa_w8a8_k_pack4_q4p(qs_base + 28 * k_raw_row_padded, k_raw_row_padded) : hmx_fa_w8a8_k_pack4_q4(qs_base + 28 * k_raw_row_padded, k_raw_row_padded)) : hmx_fa_w8a8_k_pack4(qs_base + 28 * k_raw_row_padded, k_raw_row_padded));
+            HVX_Vector     t6  = (is_q4 ? (packed ? (aligned ? hmx_fa_w8a8_k_pack4_q4pa(qs_base + 24 * k_raw_row_padded, k_raw_row_padded) : hmx_fa_w8a8_k_pack4_q4p(qs_base + 24 * k_raw_row_padded, k_raw_row_padded)) : hmx_fa_w8a8_k_pack4_q4(qs_base + 24 * k_raw_row_padded, k_raw_row_padded)) : hmx_fa_w8a8_k_pack4(qs_base + 24 * k_raw_row_padded, k_raw_row_padded));
+            HVX_Vector     t7  = (is_q4 ? (packed ? (aligned ? hmx_fa_w8a8_k_pack4_q4pa(qs_base + 28 * k_raw_row_padded, k_raw_row_padded) : hmx_fa_w8a8_k_pack4_q4p(qs_base + 28 * k_raw_row_padded, k_raw_row_padded)) : hmx_fa_w8a8_k_pack4_q4(qs_base + 28 * k_raw_row_padded, k_raw_row_padded)) : hmx_fa_w8a8_k_pack4(qs_base + 28 * k_raw_row_padded, k_raw_row_padded));
             HVX_VectorPair w67 = Q6_W_vshuff_VVR(t7, t6, -16);
 
             const HVX_Vector v_m_b4 = tile_dst[7];
@@ -582,19 +601,25 @@ static __attribute__((always_inline)) inline void hmx_fa_w8a8_k_prep_tile_impl(
 static __attribute__((noinline)) void hmx_fa_w8a8_k_prep_tile(
         const uint8_t * restrict k_raw, uint8_t * restrict dst_wt, float * restrict dst_scales,
         HVX_Vector * restrict bias_out, uint32_t valid_rows, uint32_t n_dot, size_t k_raw_row_padded) {
-    hmx_fa_w8a8_k_prep_tile_impl(k_raw, dst_wt, dst_scales, bias_out, valid_rows, n_dot, k_raw_row_padded, false, false);
+    hmx_fa_w8a8_k_prep_tile_impl(k_raw, dst_wt, dst_scales, bias_out, valid_rows, n_dot, k_raw_row_padded, false, false, false);
 }
 
 static __attribute__((noinline)) void hmx_fa_w8a8_k_prep_tile_q4_0(
         const uint8_t * restrict k_raw, uint8_t * restrict dst_wt, float * restrict dst_scales,
         HVX_Vector * restrict bias_out, uint32_t valid_rows, uint32_t n_dot, size_t k_raw_row_padded) {
-    hmx_fa_w8a8_k_prep_tile_impl(k_raw, dst_wt, dst_scales, bias_out, valid_rows, n_dot, k_raw_row_padded, true, false);
+    hmx_fa_w8a8_k_prep_tile_impl(k_raw, dst_wt, dst_scales, bias_out, valid_rows, n_dot, k_raw_row_padded, true, false, false);
 }
 
 static __attribute__((noinline)) void hmx_fa_w8a8_k_prep_tile_q4_0_packed(
         const uint8_t * restrict k_raw, uint8_t * restrict dst_wt, float * restrict dst_scales,
         HVX_Vector * restrict bias_out, uint32_t valid_rows, uint32_t n_dot, size_t k_raw_row_padded) {
-    hmx_fa_w8a8_k_prep_tile_impl(k_raw, dst_wt, dst_scales, bias_out, valid_rows, n_dot, k_raw_row_padded, true, true);
+    hmx_fa_w8a8_k_prep_tile_impl(k_raw, dst_wt, dst_scales, bias_out, valid_rows, n_dot, k_raw_row_padded, true, true, false);
+}
+
+static __attribute__((noinline)) void hmx_fa_w8a8_k_prep_tile_q4_0_packed_aligned(
+        const uint8_t * restrict k_raw, uint8_t * restrict dst_wt, float * restrict dst_scales,
+        HVX_Vector * restrict bias_out, uint32_t valid_rows, uint32_t n_dot, size_t k_raw_row_padded) {
+    hmx_fa_w8a8_k_prep_tile_impl(k_raw, dst_wt, dst_scales, bias_out, valid_rows, n_dot, k_raw_row_padded, true, true, true);
 }
 
 // Decode one 4-row x 32-col W8A8 S tile (out_hi + out_lo) into 4 FP32 vectors.
@@ -689,7 +714,8 @@ static __attribute__((always_inline)) inline void hmx_fa_w8a8_v_prep_tile_impl(
         size_t v_raw_row_padded,
         const bool is_q4,
         const bool fast,
-        const bool packed) {
+        const bool packed,
+        const bool aligned) {
 
     uint16_t off_full[64] __attribute__((aligned(128)));
     for (uint32_t c = 0; c < 32; ++c) {
@@ -759,6 +785,11 @@ static __attribute__((always_inline)) inline void hmx_fa_w8a8_v_prep_tile_impl(
                     r1 = hmx_fa_q4_0_expand(p0 + 1 * v_raw_row_padded);
                     r2 = hmx_fa_q4_0_expand(p0 + 2 * v_raw_row_padded);
                     r3 = hmx_fa_q4_0_expand(p0 + 3 * v_raw_row_padded);
+                } else if (is_q4 && aligned) {
+                    r0 = hmx_fa_load_rot(p0 + 0 * v_raw_row_padded);
+                    r1 = hmx_fa_load_rot(p0 + 1 * v_raw_row_padded);
+                    r2 = hmx_fa_load_rot(p0 + 2 * v_raw_row_padded);
+                    r3 = hmx_fa_load_rot(p0 + 3 * v_raw_row_padded);
                 } else {
                     r0 = *(const HVX_UVector *) (p0 + 0 * v_raw_row_padded);
                     r1 = *(const HVX_UVector *) (p0 + 1 * v_raw_row_padded);
@@ -827,31 +858,37 @@ static __attribute__((always_inline)) inline void hmx_fa_w8a8_v_prep_tile_impl(
 static __attribute__((noinline)) void hmx_fa_w8a8_v_prep_tile(
         const uint8_t * restrict v_base, uint8_t * restrict dst_wt, float * restrict dst_scales,
         HVX_Vector * restrict bias_out, uint32_t kv_rows, uint32_t n_col_tiles, size_t v_raw_row_padded) {
-    hmx_fa_w8a8_v_prep_tile_impl(v_base, dst_wt, dst_scales, bias_out, kv_rows, n_col_tiles, v_raw_row_padded, false, false, false);
+    hmx_fa_w8a8_v_prep_tile_impl(v_base, dst_wt, dst_scales, bias_out, kv_rows, n_col_tiles, v_raw_row_padded, false, false, false, false);
 }
 
 static __attribute__((noinline)) void hmx_fa_w8a8_v_prep_tile_fast(
         const uint8_t * restrict v_base, uint8_t * restrict dst_wt, float * restrict dst_scales,
         HVX_Vector * restrict bias_out, uint32_t kv_rows, uint32_t n_col_tiles, size_t v_raw_row_padded) {
-    hmx_fa_w8a8_v_prep_tile_impl(v_base, dst_wt, dst_scales, bias_out, kv_rows, n_col_tiles, v_raw_row_padded, false, true, false);
+    hmx_fa_w8a8_v_prep_tile_impl(v_base, dst_wt, dst_scales, bias_out, kv_rows, n_col_tiles, v_raw_row_padded, false, true, false, false);
 }
 
 static __attribute__((noinline)) void hmx_fa_w8a8_v_prep_tile_q4_0(
         const uint8_t * restrict v_base, uint8_t * restrict dst_wt, float * restrict dst_scales,
         HVX_Vector * restrict bias_out, uint32_t kv_rows, uint32_t n_col_tiles, size_t v_raw_row_padded) {
-    hmx_fa_w8a8_v_prep_tile_impl(v_base, dst_wt, dst_scales, bias_out, kv_rows, n_col_tiles, v_raw_row_padded, true, false, false);
+    hmx_fa_w8a8_v_prep_tile_impl(v_base, dst_wt, dst_scales, bias_out, kv_rows, n_col_tiles, v_raw_row_padded, true, false, false, false);
 }
 
 static __attribute__((noinline)) void hmx_fa_w8a8_v_prep_tile_q4_0_fast(
         const uint8_t * restrict v_base, uint8_t * restrict dst_wt, float * restrict dst_scales,
         HVX_Vector * restrict bias_out, uint32_t kv_rows, uint32_t n_col_tiles, size_t v_raw_row_padded) {
-    hmx_fa_w8a8_v_prep_tile_impl(v_base, dst_wt, dst_scales, bias_out, kv_rows, n_col_tiles, v_raw_row_padded, true, true, false);
+    hmx_fa_w8a8_v_prep_tile_impl(v_base, dst_wt, dst_scales, bias_out, kv_rows, n_col_tiles, v_raw_row_padded, true, true, false, false);
 }
 
 static __attribute__((noinline)) void hmx_fa_w8a8_v_prep_tile_q4_0_fast_packed(
         const uint8_t * restrict v_base, uint8_t * restrict dst_wt, float * restrict dst_scales,
         HVX_Vector * restrict bias_out, uint32_t kv_rows, uint32_t n_col_tiles, size_t v_raw_row_padded) {
-    hmx_fa_w8a8_v_prep_tile_impl(v_base, dst_wt, dst_scales, bias_out, kv_rows, n_col_tiles, v_raw_row_padded, true, true, true);
+    hmx_fa_w8a8_v_prep_tile_impl(v_base, dst_wt, dst_scales, bias_out, kv_rows, n_col_tiles, v_raw_row_padded, true, true, true, false);
+}
+
+static __attribute__((noinline)) void hmx_fa_w8a8_v_prep_tile_q4_0_fast_packed_aligned(
+        const uint8_t * restrict v_base, uint8_t * restrict dst_wt, float * restrict dst_scales,
+        HVX_Vector * restrict bias_out, uint32_t kv_rows, uint32_t n_col_tiles, size_t v_raw_row_padded) {
+    hmx_fa_w8a8_v_prep_tile_impl(v_base, dst_wt, dst_scales, bias_out, kv_rows, n_col_tiles, v_raw_row_padded, true, true, true, true);
 }
 
 static inline void hmx_fa_w8a8_gemm_run(

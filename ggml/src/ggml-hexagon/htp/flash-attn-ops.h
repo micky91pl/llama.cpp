@@ -48,6 +48,8 @@ enum htp_fa_flags {
     HTP_FA_FLAG_FAST_VPREP = (1u << 4), // W8A8: branch-free V prep for full 32-row tiles
     HTP_FA_FLAG_SFM_KPREP  = (1u << 5), // W8A8 pipeline: single-thread softmax runs alongside next K prep
     HTP_FA_FLAG_Q4_PACKED  = (1u << 6), // W8A8 Q4_0 K/V prep: expand nibbles once per 4 interleaved rows
+    HTP_FA_FLAG_SFM_FAST   = (1u << 7), // W8A8 softmax: schedulable loops, fused exp/sum/quant pass
+    HTP_FA_FLAG_ALIGNED_LD = (1u << 8), // W8A8 Q4_0 packed prep: aligned VTCM loads + rotate instead of unaligned loads
 };
 
 static inline void htp_fa_mdev_teams(uint32_t n_kv_heads, uint32_t mdev_count, bool head_split,
