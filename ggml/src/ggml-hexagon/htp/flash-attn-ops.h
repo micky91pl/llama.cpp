@@ -45,6 +45,8 @@ enum htp_fa_flags {
     HTP_FA_FLAG_HEAD_SPLIT = (1u << 1), // partition by KV heads in multicore (0 = token partition)
     HTP_FA_FLAG_MASK_BCAST = (1u << 2), // mask broadcast across heads
     HTP_FA_FLAG_PIPELINE   = (1u << 3), // pipelined HMX execution
+    HTP_FA_FLAG_FAST_VPREP = (1u << 4), // W8A8: branch-free V prep for full 32-row tiles
+    HTP_FA_FLAG_SFM_KPREP  = (1u << 5), // W8A8 pipeline: single-thread softmax runs alongside next K prep
 };
 
 static inline void htp_fa_mdev_teams(uint32_t n_kv_heads, uint32_t mdev_count, bool head_split,

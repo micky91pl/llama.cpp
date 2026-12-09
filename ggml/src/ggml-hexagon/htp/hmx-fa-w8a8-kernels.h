@@ -657,7 +657,8 @@ static __attribute__((always_inline)) inline void hmx_fa_w8a8_v_prep_tile_impl(
         uint32_t kv_rows,
         uint32_t n_col_tiles,
         size_t v_raw_row_padded,
-        const bool is_q4) {
+        const bool is_q4,
+        const bool fast) {
 
     uint16_t off_full[64] __attribute__((aligned(128)));
     for (uint32_t c = 0; c < 32; ++c) {
@@ -712,6 +713,50 @@ static __attribute__((always_inline)) inline void hmx_fa_w8a8_v_prep_tile_impl(
         HVX_Vector v_m_h   = Q6_Vh_vpacke_VwVw(v_m_u8, v_m_u8);
         HVX_Vector v_m_b   = Q6_V_vxor_VV(Q6_Vb_vpacke_VhVh(v_m_h, v_m_h), Q6_Vb_vsplat_R(0x80));
 
+        if (fast && kv_rows - kt * 32 >= 32) {
+            // Full 32-row tile: no per-row bounds checks (branch-free), so the 4 rows of a group and
+            // neighbouring groups can be scheduled together instead of one dependent chain per row.
+            const uint8_t * pt = v_base + (size_t) kt * 32 * v_raw_row_padded + 2;
+            HVX_Vector      l1a = Q6_V_vzero();
+            HVX_Vector      l1b = Q6_V_vzero();
+            #pragma clang loop unroll_count(2)
+            for (uint32_t g = 0; g < 8; ++g) {
+                const uint8_t * p0 = pt + (size_t) g * 4 * v_raw_row_padded;
+                HVX_Vector r0, r1, r2, r3;
+                if (is_q4) {
+                    r0 = hmx_fa_q4_0_expand(p0 + 0 * v_raw_row_padded);
+                    r1 = hmx_fa_q4_0_expand(p0 + 1 * v_raw_row_padded);
+                    r2 = hmx_fa_q4_0_expand(p0 + 2 * v_raw_row_padded);
+                    r3 = hmx_fa_q4_0_expand(p0 + 3 * v_raw_row_padded);
+                } else {
+                    r0 = *(const HVX_UVector *) (p0 + 0 * v_raw_row_padded);
+                    r1 = *(const HVX_UVector *) (p0 + 1 * v_raw_row_padded);
+                    r2 = *(const HVX_UVector *) (p0 + 2 * v_raw_row_padded);
+                    r3 = *(const HVX_UVector *) (p0 + 3 * v_raw_row_padded);
+                }
+                HVX_Vector v02 = Q6_V_lo_W(Q6_W_vshuff_VVR(r2, r0, -1));
+                HVX_Vector v13 = Q6_V_lo_W(Q6_W_vshuff_VVR(r3, r1, -1));
+                HVX_Vector v_q = Q6_V_lo_W(Q6_W_vshuff_VVR(v13, v02, -1));
+
+                HVX_Vector     v_m = hvx_vec_repl_f32(Q6_V_vror_VR(v_m_b, g * 4));
+                HVX_VectorPair vp  = Q6_Wh_vmpy_VbVb(v_q, v_m);
+#if __HVX_ARCH__ >= 79
+                HVX_Vector v_W = Q6_Vb_vasr_VhVhR_rnd_sat(Q6_V_hi_W(vp), Q6_V_lo_W(vp), 7);
+#else
+                HVX_Vector v_W = Q6_Vb_vround_VhVh_sat(Q6_Vh_vasl_VhR(Q6_V_hi_W(vp), 1),
+                                                       Q6_Vh_vasl_VhR(Q6_V_lo_W(vp), 1));
+#endif
+                tile_dst[g] = v_W;
+                if (g & 1) {
+                    l1b = Q6_Vw_vrmpyacc_VwVubVb(l1b, Q6_Vb_vabs_Vb(v_W), v_ones_s8);
+                } else {
+                    l1a = Q6_Vw_vrmpyacc_VwVubVb(l1a, Q6_Vb_vabs_Vb(v_W), v_ones_s8);
+                }
+            }
+            v_l1_w = Q6_Vw_vadd_VwVw(v_l1_w, Q6_Vw_vadd_VwVw(l1a, l1b));
+            continue;
+        }
+
         #pragma clang loop pipeline(disable) unroll(disable)
         for (uint32_t g = 0; g < 8; ++g) {
             const uint32_t  k0  = kt * 32 + g * 4;
@@ -748,13 +793,25 @@ static __attribute__((always_inline)) inline void hmx_fa_w8a8_v_prep_tile_impl(
 static __attribute__((noinline)) void hmx_fa_w8a8_v_prep_tile(
         const uint8_t * restrict v_base, uint8_t * restrict dst_wt, float * restrict dst_scales,
         HVX_Vector * restrict bias_out, uint32_t kv_rows, uint32_t n_col_tiles, size_t v_raw_row_padded) {
-    hmx_fa_w8a8_v_prep_tile_impl(v_base, dst_wt, dst_scales, bias_out, kv_rows, n_col_tiles, v_raw_row_padded, false);
+    hmx_fa_w8a8_v_prep_tile_impl(v_base, dst_wt, dst_scales, bias_out, kv_rows, n_col_tiles, v_raw_row_padded, false, false);
+}
+
+static __attribute__((noinline)) void hmx_fa_w8a8_v_prep_tile_fast(
+        const uint8_t * restrict v_base, uint8_t * restrict dst_wt, float * restrict dst_scales,
+        HVX_Vector * restrict bias_out, uint32_t kv_rows, uint32_t n_col_tiles, size_t v_raw_row_padded) {
+    hmx_fa_w8a8_v_prep_tile_impl(v_base, dst_wt, dst_scales, bias_out, kv_rows, n_col_tiles, v_raw_row_padded, false, true);
 }
 
 static __attribute__((noinline)) void hmx_fa_w8a8_v_prep_tile_q4_0(
         const uint8_t * restrict v_base, uint8_t * restrict dst_wt, float * restrict dst_scales,
         HVX_Vector * restrict bias_out, uint32_t kv_rows, uint32_t n_col_tiles, size_t v_raw_row_padded) {
-    hmx_fa_w8a8_v_prep_tile_impl(v_base, dst_wt, dst_scales, bias_out, kv_rows, n_col_tiles, v_raw_row_padded, true);
+    hmx_fa_w8a8_v_prep_tile_impl(v_base, dst_wt, dst_scales, bias_out, kv_rows, n_col_tiles, v_raw_row_padded, true, false);
+}
+
+static __attribute__((noinline)) void hmx_fa_w8a8_v_prep_tile_q4_0_fast(
+        const uint8_t * restrict v_base, uint8_t * restrict dst_wt, float * restrict dst_scales,
+        HVX_Vector * restrict bias_out, uint32_t kv_rows, uint32_t n_col_tiles, size_t v_raw_row_padded) {
+    hmx_fa_w8a8_v_prep_tile_impl(v_base, dst_wt, dst_scales, bias_out, kv_rows, n_col_tiles, v_raw_row_padded, true, true);
 }
 
 static inline void hmx_fa_w8a8_gemm_run(

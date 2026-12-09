@@ -129,6 +129,8 @@ struct hmx_fa_context {
     const struct htp_tensor *      v;
     bool         pipeline;  // true when n_kv_blocks >= FA_MIN_KV_BLOCKS && n_hvx >= 2
     bool         is_w8a8;
+    bool         fast_vprep;  // HTP_FA_FLAG_FAST_VPREP
+    bool         sfm_kprep;   // HTP_FA_FLAG_SFM_KPREP
     uint32_t     n_hvx;
 
     // Op parameters
@@ -1740,7 +1742,13 @@ static void fa_w8a8_v_prep_thread(const htp_thread_t * th, unsigned int n, unsig
         uint8_t *       dst_wt   = (uint8_t *) args->v_tiles_dst + (size_t) dv_tile * n_col_tiles * HMX_W8A8_WT_TILE_SIZE;
         float *         dst_sc   = factx->vtcm_v_scales[buf_idx] + (size_t) dv_tile * HMX_W8A8_TILE_N_COLS;
         HVX_Vector *    bias_out = (HVX_Vector *) (factx->vtcm_v_bias[buf_idx] + (size_t) dv_tile * 2 * HMX_W8A8_BIAS_BANK_SIZE);
-        if (v_q4) {
+        if (factx->fast_vprep) {
+            if (v_q4) {
+                hmx_fa_w8a8_v_prep_tile_q4_0_fast(v_base, dst_wt, dst_sc, bias_out, kv_rows, n_col_tiles, factx->v_raw_row_padded);
+            } else {
+                hmx_fa_w8a8_v_prep_tile_fast(v_base, dst_wt, dst_sc, bias_out, kv_rows, n_col_tiles, factx->v_raw_row_padded);
+            }
+        } else if (v_q4) {
             hmx_fa_w8a8_v_prep_tile_q4_0(v_base, dst_wt, dst_sc, bias_out, kv_rows, n_col_tiles, factx->v_raw_row_padded);
         } else {
             hmx_fa_w8a8_v_prep_tile(v_base, dst_wt, dst_sc, bias_out, kv_rows, n_col_tiles, factx->v_raw_row_padded);
@@ -3637,13 +3645,7 @@ static void fa_w8a8_softmax_thread(const htp_thread_t * th, unsigned int n, unsi
                          args->has_alibi, factx->has_softcap);
 }
 
-static void fa_phase_softmax_and_build_d(struct hmx_fa_context * factx,
-                                         fa_softmax_args_t *     sargs,
-                                         size_t                  n_row_tiles,
-                                         size_t                  n_row_tiles_g_br) {
-    work_queue_t wp = factx->octx->ctx->hvx_queue;
-    const size_t n_row_vec_cnt = hmx_ceil_div(sargs->n_rows_g, 64);
-
+static work_queue_func_t fa_pick_softmax_fn(const struct hmx_fa_context * factx, const fa_softmax_args_t * sargs) {
     work_queue_func_t softmax_fn;
     if (factx->is_w8a8) {
         softmax_fn = fa_w8a8_softmax_thread;
@@ -3666,6 +3668,17 @@ static void fa_phase_softmax_and_build_d(struct hmx_fa_context * factx,
             }
         }
     }
+    return softmax_fn;
+}
+
+static void fa_phase_softmax_and_build_d(struct hmx_fa_context * factx,
+                                         fa_softmax_args_t *     sargs,
+                                         size_t                  n_row_tiles,
+                                         size_t                  n_row_tiles_g_br) {
+    work_queue_t wp = factx->octx->ctx->hvx_queue;
+    const size_t n_row_vec_cnt = hmx_ceil_div(sargs->n_rows_g, 64);
+
+    work_queue_func_t softmax_fn = fa_pick_softmax_fn(factx, sargs);
 
     uint32_t n_use = 1;
     if (factx->n_hvx > 1 && n_row_vec_cnt >= 2) {
@@ -3673,6 +3686,39 @@ static void fa_phase_softmax_and_build_d(struct hmx_fa_context * factx,
         sargs->thread_div = init_fastdiv_values(n_use);
     }
     work_queue_run(wp, softmax_fn, sargs, n_use);
+}
+
+// Decode (single 64-row softmax vector): the softmax runs on one HVX thread only. Run it on thread 0 while the
+// other threads do the W8A8 K prep of the next KV block (independent buffers: softmax reads S/K-scales[buf_idx] and
+// writes P[buf_idx]; K prep writes K tiles/scales/bias[next_buf]).
+typedef struct {
+    fa_softmax_args_t * sargs;
+    work_queue_func_t   softmax_fn;
+    fa_k_int_args_t *   kargs;
+} fa_sfm_kprep_args_t;
+
+static void fa_sfm_kprep_thread(const htp_thread_t * th, unsigned int n, unsigned int i, void * data) {
+    fa_sfm_kprep_args_t * a = (fa_sfm_kprep_args_t *) data;
+    if (i == 0) {
+        a->softmax_fn(th, 1, 0, a->sargs);
+    } else {
+        fa_w8a8_k_prep_thread(th, n - 1, i - 1, a->kargs);
+    }
+}
+
+static void fa_phase_softmax_with_k_prep(struct hmx_fa_context * factx,
+                                         fa_softmax_args_t *     sargs,
+                                         uint32_t                k_rows,
+                                         size_t                  k_src_stride,
+                                         void *                  curr_k,
+                                         uint32_t                k_start,
+                                         size_t                  k_buf_idx) {
+    work_queue_t        wp    = factx->octx->ctx->hvx_queue;
+    fa_k_int_args_t     kargs = { factx, k_rows, k_src_stride, curr_k, k_start, 0, k_buf_idx };
+    fa_sfm_kprep_args_t a     = { sargs, fa_pick_softmax_fn(factx, sargs), &kargs };
+    const uint32_t n_ct = hmx_ceil_div(k_rows, HMX_W8A8_TILE_N_COLS);
+    const uint32_t n    = 1 + (uint32_t) hex_smin((size_t) factx->n_hvx - 1, (size_t) n_ct);
+    work_queue_run(wp, fa_sfm_kprep_thread, &a, n);
 }
 
 typedef struct {
@@ -4286,6 +4332,8 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
     factx.is_dst_fp32    = (dst->type == HTP_TYPE_F32);
     factx.pipeline       = (kparams->flags & HTP_FA_FLAG_PIPELINE) != 0;
     factx.is_w8a8        = (kparams->kernel_type == HTP_FA_KERNEL_HMX_W8A8);
+    factx.fast_vprep     = (kparams->flags & HTP_FA_FLAG_FAST_VPREP) != 0;
+    factx.sfm_kprep      = (kparams->flags & HTP_FA_FLAG_SFM_KPREP) != 0;
     factx.mask_broadcast = (kparams->flags & HTP_FA_FLAG_MASK_BCAST) != 0;
     if (mask) {
         factx.src3_div2  = kparams->src3_div2;
@@ -4689,6 +4737,13 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
                         }
 
                         // ---- 4. Pop and run K-prep for next active block & push next QK-dot ----
+                        // sfm_kprep (decode): K prep of the next block is deferred and runs together with the
+                        // single-thread softmax of this block (step 6); its QK-dot is pushed after that.
+                        const bool sfm_kprep = factx.is_w8a8 && factx.sfm_kprep && n_hvx >= 2 &&
+                                               hmx_ceil_div(n_rows_g, 64) == 1 && step + 1 < n_active_blocks;
+                        void *     sk_next_k     = NULL;
+                        uint32_t   sk_next_start = 0;
+                        uint32_t   sk_next_rows  = 0;
                         if (step + 1 < n_active_blocks) {
                             const uint32_t next_blk   = active_blocks[step + 1];
                             const uint32_t next_start = next_blk * Bc;
@@ -4696,6 +4751,11 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
                             const size_t   next_buf   = 1 - buf_idx;
 
                             void * next_k = (void *) dma_queue_pop(dma_q).dst;
+                            if (sfm_kprep) {
+                                sk_next_k     = next_k;
+                                sk_next_start = next_start;
+                                sk_next_rows  = next_rows;
+                            } else {
                             fa_phase_k_interleave(&factx, next_rows, k_src_stride, next_k, next_start, next_buf);
 
                             if (factx.is_w8a8) {
@@ -4719,6 +4779,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
                                 qk_job[next_buf].hmx_scales     = factx.vtcm_hmx_scales_qk;
                                 hmx_queue_push(hmx_q, hmx_queue_make_desc(hmx_fa_qk_dot_worker, &qk_job[next_buf]));
                             }
+                            } // !sfm_kprep
                         }
 
                         // ---- 5. Wait for current block's QK-dot to finish ----
@@ -4750,7 +4811,22 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
                         sargs.slopes               = factx.vtcm_slopes;
 
                         // Run Softmax on HVX (blocking call)
-                        fa_phase_softmax_and_build_d(&factx, &sargs, n_row_tiles, n_row_tiles_g_br);
+                        if (sfm_kprep) {
+                            const size_t next_buf = 1 - buf_idx;
+                            fa_phase_softmax_with_k_prep(&factx, &sargs, sk_next_rows, k_src_stride, sk_next_k, sk_next_start, next_buf);
+
+                            // Push next QK-dot after PV(step - 1): pop order below retires PV(step - 1) first
+                            w8a8_qk_job[next_buf].q_tiles        = (const uint8_t *) factx.vtcm_q_tiles;
+                            w8a8_qk_job[next_buf].k_tiles        = (const uint8_t *) factx.vtcm_k_tiles[next_buf];
+                            w8a8_qk_job[next_buf].k_bias         = factx.vtcm_k_bias[next_buf];
+                            w8a8_qk_job[next_buf].s_tiles        = (uint8_t *) factx.vtcm_s_tiles[next_buf];
+                            w8a8_qk_job[next_buf].n_row_tiles_64 = n_row_tiles_64;
+                            w8a8_qk_job[next_buf].n_col_tiles    = (uint32_t) hmx_ceil_div(sk_next_rows, HMX_W8A8_TILE_N_COLS);
+                            w8a8_qk_job[next_buf].n_dot_tiles    = DK / 32;
+                            hmx_queue_push(hmx_q, hmx_queue_make_desc(hmx_fa_w8a8_qk_dot_worker, &w8a8_qk_job[next_buf]));
+                        } else {
+                            fa_phase_softmax_and_build_d(&factx, &sargs, n_row_tiles, n_row_tiles_g_br);
+                        }
 
                         // Wait for HMX O update / PV for step - 1 to finish
                         if (step > 0) {
