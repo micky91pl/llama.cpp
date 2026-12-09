@@ -396,6 +396,29 @@ static inline void hmx_fa_w8a8_q_prep_f16(
     }
 }
 
+// Q4_0 KV: expand the 16 nibble bytes at p into int8 values (nibble - 8) * 16 in bytes 0..31 (q4_0 layout: qs[j]
+// low nibble is element j, high nibble is element j + 16). The x16 pre-scale uses the full int8 range so the later
+// per-row rescale to a common scale keeps precision (same scheme as the Q4_0 W8A8 matmul: xor 0x88, mask 0xF0);
+// callers compensate with an 8/127 instead of 128/127 scale multiplier. Bytes 32..127 are don't-care.
+static inline HVX_Vector hmx_fa_q4_0_expand(const uint8_t * p) {
+    const HVX_Vector mask_f0 = Q6_Vb_vsplat_R(0xF0);
+    const HVX_Vector v   = Q6_V_vxor_VV(*(const HVX_UVector *) p, Q6_Vb_vsplat_R(0x88));
+    const HVX_Vector lo  = Q6_V_vand_VV(Q6_Vh_vasl_VhR(v, 4), mask_f0);
+    const HVX_Vector hi  = Q6_V_vand_VV(v, mask_f0);
+    const HVX_Vector his = Q6_V_vror_VR(hi, 112);   // hi[0..15] -> bytes 16..31
+    return Q6_V_vmux_QVV(Q6_Q_vsetq_R(16), lo, his);
+}
+
+static inline HVX_Vector hmx_fa_w8a8_k_pack4_q4(const uint8_t * p, size_t stride) {
+    HVX_Vector v0  = hmx_fa_q4_0_expand(p + 0 * stride);
+    HVX_Vector v1  = hmx_fa_q4_0_expand(p + 1 * stride);
+    HVX_Vector v2  = hmx_fa_q4_0_expand(p + 2 * stride);
+    HVX_Vector v3  = hmx_fa_q4_0_expand(p + 3 * stride);
+    HVX_Vector p01 = Q6_V_lo_W(Q6_W_vshuff_VVR(v1, v0, -4));
+    HVX_Vector p23 = Q6_V_lo_W(Q6_W_vshuff_VVR(v3, v2, -4));
+    return Q6_V_lo_W(Q6_W_vshuff_VVR(p23, p01, -8));
+}
+
 static inline HVX_Vector hmx_fa_w8a8_k_pack4(const uint8_t * p, size_t stride) {
     HVX_Vector v0  = *(const HVX_UVector *) (p + 0 * stride);
     HVX_Vector v1  = *(const HVX_UVector *) (p + 1 * stride);
@@ -434,15 +457,17 @@ static inline void hmx_fa_w8a8_k_rescale_pair(
     hmx_w8a8_store_and_accum_pair(tile_dst, pair_idx, v_W0, v_W1, v_sum_w, v_l1_w);
 }
 
-// Q8_0 K -> S8 weight.b 32x32 tiles for one column tile (32 KV rows).
-static __attribute__((noinline)) void hmx_fa_w8a8_k_prep_tile(
+// Q8_0 (or Q4_0 with is_q4) K -> S8 weight.b 32x32 tiles for one column tile (32 KV rows).
+static __attribute__((always_inline)) inline void hmx_fa_w8a8_k_prep_tile_impl(
         const uint8_t * restrict k_raw,
         uint8_t * restrict dst_wt,
         float * restrict dst_scales,
         HVX_Vector * restrict bias_out,
         uint32_t valid_rows,
         uint32_t n_dot,
-        size_t k_raw_row_padded) {
+        size_t k_raw_row_padded,
+        const bool is_q4) {
+    const uint32_t blk = is_q4 ? 18 : 34;   // block_q4_0 / block_q8_0 size
 
     uint16_t off_l1[64] __attribute__((aligned(128)));
     for (uint32_t c = 0; c < 32; ++c) {
@@ -456,7 +481,7 @@ static __attribute__((noinline)) void hmx_fa_w8a8_k_prep_tile(
     // Step 1: gather Q8_0 block scales into tile_dst[kt * 8 + 7] and compute per-channel max
     HVX_Vector * tile_dst_all = (HVX_Vector *) dst_wt;
     for (uint32_t kt = 0; kt < n_dot; ++kt) {
-        Q6_vgather_ARMVh(&tile_dst_all[kt * 8 + 7], (size_t) (k_raw + kt * 34), mu, v_off_h);
+        Q6_vgather_ARMVh(&tile_dst_all[kt * 8 + 7], (size_t) (k_raw + kt * blk), mu, v_off_h);
     }
     hvx_gather_sync(&tile_dst_all[(n_dot - 1) * 8 + 7]);
 
@@ -483,15 +508,15 @@ static __attribute__((noinline)) void hmx_fa_w8a8_k_prep_tile(
     #pragma clang loop pipeline(disable) unroll(disable)
     for (uint32_t kt = 0; kt < n_dot; ++kt) {
         HVX_Vector *    tile_dst = tile_dst_all + kt * 8;
-        const uint8_t * qs_base  = k_raw + kt * 34 + 2;
+        const uint8_t * qs_base  = k_raw + kt * blk + 2;
 
         HVX_Vector b0, b1, b4, b5;
         {
-            HVX_Vector     t0  = hmx_fa_w8a8_k_pack4(qs_base +  0 * k_raw_row_padded, k_raw_row_padded);
-            HVX_Vector     t1  = hmx_fa_w8a8_k_pack4(qs_base +  4 * k_raw_row_padded, k_raw_row_padded);
+            HVX_Vector     t0  = (is_q4 ? hmx_fa_w8a8_k_pack4_q4(qs_base +  0 * k_raw_row_padded, k_raw_row_padded) : hmx_fa_w8a8_k_pack4(qs_base +  0 * k_raw_row_padded, k_raw_row_padded));
+            HVX_Vector     t1  = (is_q4 ? hmx_fa_w8a8_k_pack4_q4(qs_base +  4 * k_raw_row_padded, k_raw_row_padded) : hmx_fa_w8a8_k_pack4(qs_base +  4 * k_raw_row_padded, k_raw_row_padded));
             HVX_VectorPair w01 = Q6_W_vshuff_VVR(t1, t0, -16);
-            HVX_Vector     t2  = hmx_fa_w8a8_k_pack4(qs_base +  8 * k_raw_row_padded, k_raw_row_padded);
-            HVX_Vector     t3  = hmx_fa_w8a8_k_pack4(qs_base + 12 * k_raw_row_padded, k_raw_row_padded);
+            HVX_Vector     t2  = (is_q4 ? hmx_fa_w8a8_k_pack4_q4(qs_base +  8 * k_raw_row_padded, k_raw_row_padded) : hmx_fa_w8a8_k_pack4(qs_base +  8 * k_raw_row_padded, k_raw_row_padded));
+            HVX_Vector     t3  = (is_q4 ? hmx_fa_w8a8_k_pack4_q4(qs_base + 12 * k_raw_row_padded, k_raw_row_padded) : hmx_fa_w8a8_k_pack4(qs_base + 12 * k_raw_row_padded, k_raw_row_padded));
             HVX_VectorPair w23 = Q6_W_vshuff_VVR(t3, t2, -16);
 
             HVX_VectorPair u0 = Q6_W_vshuff_VVR(Q6_V_lo_W(w23), Q6_V_lo_W(w01), -32);
@@ -503,11 +528,11 @@ static __attribute__((noinline)) void hmx_fa_w8a8_k_prep_tile(
         }
 
         {
-            HVX_Vector     t4  = hmx_fa_w8a8_k_pack4(qs_base + 16 * k_raw_row_padded, k_raw_row_padded);
-            HVX_Vector     t5  = hmx_fa_w8a8_k_pack4(qs_base + 20 * k_raw_row_padded, k_raw_row_padded);
+            HVX_Vector     t4  = (is_q4 ? hmx_fa_w8a8_k_pack4_q4(qs_base + 16 * k_raw_row_padded, k_raw_row_padded) : hmx_fa_w8a8_k_pack4(qs_base + 16 * k_raw_row_padded, k_raw_row_padded));
+            HVX_Vector     t5  = (is_q4 ? hmx_fa_w8a8_k_pack4_q4(qs_base + 20 * k_raw_row_padded, k_raw_row_padded) : hmx_fa_w8a8_k_pack4(qs_base + 20 * k_raw_row_padded, k_raw_row_padded));
             HVX_VectorPair w45 = Q6_W_vshuff_VVR(t5, t4, -16);
-            HVX_Vector     t6  = hmx_fa_w8a8_k_pack4(qs_base + 24 * k_raw_row_padded, k_raw_row_padded);
-            HVX_Vector     t7  = hmx_fa_w8a8_k_pack4(qs_base + 28 * k_raw_row_padded, k_raw_row_padded);
+            HVX_Vector     t6  = (is_q4 ? hmx_fa_w8a8_k_pack4_q4(qs_base + 24 * k_raw_row_padded, k_raw_row_padded) : hmx_fa_w8a8_k_pack4(qs_base + 24 * k_raw_row_padded, k_raw_row_padded));
+            HVX_Vector     t7  = (is_q4 ? hmx_fa_w8a8_k_pack4_q4(qs_base + 28 * k_raw_row_padded, k_raw_row_padded) : hmx_fa_w8a8_k_pack4(qs_base + 28 * k_raw_row_padded, k_raw_row_padded));
             HVX_VectorPair w67 = Q6_W_vshuff_VVR(t7, t6, -16);
 
             const HVX_Vector v_m_b4 = tile_dst[7];
@@ -527,7 +552,19 @@ static __attribute__((noinline)) void hmx_fa_w8a8_k_prep_tile(
     }
 
     // Step 3: emit per-channel scales and HMX bias banks
-    hmx_w8a8_emit_scales_and_bias(v_max_sf, 128.0f / 127.0f, v_sum_w, v_l1_w, dst_scales, bias_out);
+    hmx_w8a8_emit_scales_and_bias(v_max_sf, is_q4 ? (8.0f / 127.0f) : (128.0f / 127.0f), v_sum_w, v_l1_w, dst_scales, bias_out);
+}
+
+static __attribute__((noinline)) void hmx_fa_w8a8_k_prep_tile(
+        const uint8_t * restrict k_raw, uint8_t * restrict dst_wt, float * restrict dst_scales,
+        HVX_Vector * restrict bias_out, uint32_t valid_rows, uint32_t n_dot, size_t k_raw_row_padded) {
+    hmx_fa_w8a8_k_prep_tile_impl(k_raw, dst_wt, dst_scales, bias_out, valid_rows, n_dot, k_raw_row_padded, false);
+}
+
+static __attribute__((noinline)) void hmx_fa_w8a8_k_prep_tile_q4_0(
+        const uint8_t * restrict k_raw, uint8_t * restrict dst_wt, float * restrict dst_scales,
+        HVX_Vector * restrict bias_out, uint32_t valid_rows, uint32_t n_dot, size_t k_raw_row_padded) {
+    hmx_fa_w8a8_k_prep_tile_impl(k_raw, dst_wt, dst_scales, bias_out, valid_rows, n_dot, k_raw_row_padded, true);
 }
 
 // Decode one 4-row x 32-col W8A8 S tile (out_hi + out_lo) into 4 FP32 vectors.
@@ -610,15 +647,17 @@ static inline void hmx_fa_w8a8_pack_p_quad_u8_sm(
 #endif
 }
 
-// Zero-gather Q8_0 V -> S8 weight.b 32x32 tiles for one DV tile (32 output cols) across kv_rows.
-static __attribute__((noinline)) void hmx_fa_w8a8_v_prep_tile(
+// Zero-gather Q8_0 (or Q4_0 with is_q4) V -> S8 weight.b 32x32 tiles for one DV tile (32 output cols) across kv_rows.
+// v_base points at the DV tile's block in the first row (the caller offsets by the block size of the V type).
+static __attribute__((always_inline)) inline void hmx_fa_w8a8_v_prep_tile_impl(
         const uint8_t * restrict v_base,
         uint8_t * restrict dst_wt,
         float * restrict dst_scales,
         HVX_Vector * restrict bias_out,
         uint32_t kv_rows,
         uint32_t n_col_tiles,
-        size_t v_raw_row_padded) {
+        size_t v_raw_row_padded,
+        const bool is_q4) {
 
     uint16_t off_full[64] __attribute__((aligned(128)));
     for (uint32_t c = 0; c < 32; ++c) {
@@ -677,10 +716,13 @@ static __attribute__((noinline)) void hmx_fa_w8a8_v_prep_tile(
         for (uint32_t g = 0; g < 8; ++g) {
             const uint32_t  k0  = kt * 32 + g * 4;
             const uint8_t * p0  = v_base + (size_t) k0 * v_raw_row_padded + 2;
-            HVX_Vector r0 = (k0 + 0 < kv_rows) ? *(const HVX_UVector *) (p0 + 0 * v_raw_row_padded) : Q6_V_vzero();
-            HVX_Vector r1 = (k0 + 1 < kv_rows) ? *(const HVX_UVector *) (p0 + 1 * v_raw_row_padded) : Q6_V_vzero();
-            HVX_Vector r2 = (k0 + 2 < kv_rows) ? *(const HVX_UVector *) (p0 + 2 * v_raw_row_padded) : Q6_V_vzero();
-            HVX_Vector r3 = (k0 + 3 < kv_rows) ? *(const HVX_UVector *) (p0 + 3 * v_raw_row_padded) : Q6_V_vzero();
+#define HMX_FA_V_ROW(r) ((k0 + (r) < kv_rows) ? (is_q4 ? hmx_fa_q4_0_expand(p0 + (r) * v_raw_row_padded) \
+                                                      : *(const HVX_UVector *) (p0 + (r) * v_raw_row_padded)) : Q6_V_vzero())
+            HVX_Vector r0 = HMX_FA_V_ROW(0);
+            HVX_Vector r1 = HMX_FA_V_ROW(1);
+            HVX_Vector r2 = HMX_FA_V_ROW(2);
+            HVX_Vector r3 = HMX_FA_V_ROW(3);
+#undef HMX_FA_V_ROW
 
             HVX_Vector v02 = Q6_V_lo_W(Q6_W_vshuff_VVR(r2, r0, -1));
             HVX_Vector v13 = Q6_V_lo_W(Q6_W_vshuff_VVR(r3, r1, -1));
@@ -700,7 +742,19 @@ static __attribute__((noinline)) void hmx_fa_w8a8_v_prep_tile(
     }
 
     // Pass 3: emit zp=0 per-channel scales and HMX bias banks
-    hmx_w8a8_emit_scales_and_bias_zp0(v_max_sf, 128.0f / 127.0f, v_l1_w, dst_scales, bias_out);
+    hmx_w8a8_emit_scales_and_bias_zp0(v_max_sf, is_q4 ? (8.0f / 127.0f) : (128.0f / 127.0f), v_l1_w, dst_scales, bias_out);
+}
+
+static __attribute__((noinline)) void hmx_fa_w8a8_v_prep_tile(
+        const uint8_t * restrict v_base, uint8_t * restrict dst_wt, float * restrict dst_scales,
+        HVX_Vector * restrict bias_out, uint32_t kv_rows, uint32_t n_col_tiles, size_t v_raw_row_padded) {
+    hmx_fa_w8a8_v_prep_tile_impl(v_base, dst_wt, dst_scales, bias_out, kv_rows, n_col_tiles, v_raw_row_padded, false);
+}
+
+static __attribute__((noinline)) void hmx_fa_w8a8_v_prep_tile_q4_0(
+        const uint8_t * restrict v_base, uint8_t * restrict dst_wt, float * restrict dst_scales,
+        HVX_Vector * restrict bias_out, uint32_t kv_rows, uint32_t n_col_tiles, size_t v_raw_row_padded) {
+    hmx_fa_w8a8_v_prep_tile_impl(v_base, dst_wt, dst_scales, bias_out, kv_rows, n_col_tiles, v_raw_row_padded, true);
 }
 
 static inline void hmx_fa_w8a8_gemm_run(
