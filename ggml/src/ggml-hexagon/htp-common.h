@@ -23,6 +23,7 @@ extern size_t opt_mbuf_total;
 extern int    opt_mm_select;
 extern int    opt_mm_fwht;
 extern int    opt_fa_select;
+extern int    opt_fa_opt;
 extern int    opt_hmx_f16;     // 0 = never use the FP16 HMX kernels (matmul and flash attention)
 extern int    opt_fa_split;
 extern int    opt_li_select;
