@@ -1565,6 +1565,107 @@ UseGgmlGemm2:;
 
 // ggml_compute_forward_mul_mat_id
 
+#if defined(__linux__)
+#include <sys/mman.h>
+
+// MoE expert prefetch for expert weights read through mmap from a model file that does not fit in RAM
+// (e.g. -ncmoe with -lm mmap): without it the compute threads fault the selected experts in a few pages
+// at a time. MADV_WILLNEED starts the reads of all selected expert slices up front, so they are in flight
+// together, and the slices of the following MUL_MAT_ID ops with the same ids are requested too.
+// GGML_CPU_MOE_PREFETCH: 0 = off, 1 = this op only, 2 = also the next ops with the same ids (default)
+// GGML_CPU_MOE_PREFETCH_MAX: max MiB requested per op (default 64); when this op's experts alone need more
+// (large batches touch most experts) nothing is requested and the kernel readahead does the work as before.
+static atomic_int ggml_cpu_moe_prefetch_mode   = -1;
+static atomic_int ggml_cpu_moe_prefetch_max_mb = -1;
+
+#define GGML_CPU_MOE_PREFETCH_MAX_SRC 4
+
+static void ggml_cpu_moe_prefetch(
+        const struct ggml_compute_params * params,
+        const struct ggml_tensor * dst,
+        const int64_t * matrix_row_counts,
+        int n_as) {
+    int mode = atomic_load_explicit(&ggml_cpu_moe_prefetch_mode, memory_order_relaxed);
+    if (mode < 0) {
+        const char * s = getenv("GGML_CPU_MOE_PREFETCH");
+        mode = s ? atoi(s) : 2;
+        atomic_store_explicit(&ggml_cpu_moe_prefetch_mode, mode, memory_order_relaxed);
+    }
+    if (mode <= 0) {
+        return;
+    }
+    int max_mb = atomic_load_explicit(&ggml_cpu_moe_prefetch_max_mb, memory_order_relaxed);
+    if (max_mb < 0) {
+        const char * s = getenv("GGML_CPU_MOE_PREFETCH_MAX");
+        max_mb = s ? atoi(s) : 64;
+        atomic_store_explicit(&ggml_cpu_moe_prefetch_max_mb, max_mb, memory_order_relaxed);
+    }
+
+    const struct ggml_tensor * ids = dst->src[2];
+
+    int n_used = 0;
+    for (int a = 0; a < n_as; ++a) {
+        n_used += matrix_row_counts[a] > 0;
+    }
+    if (n_used == 0) {
+        return;
+    }
+
+    const size_t budget = (size_t) max_mb << 20;
+
+    const struct ggml_tensor * srcs[GGML_CPU_MOE_PREFETCH_MAX_SRC];
+    int    n_srcs = 0;
+    size_t total  = (size_t) n_used * dst->src[0]->nb[2];
+    if (total > budget) {
+        return;
+    }
+    srcs[n_srcs++] = dst->src[0];
+
+    // the gate/up/down expert matmuls of one MoE layer share the ids tensor and follow each other closely
+    const struct ggml_cgraph * cgraph = params->threadpool ? params->threadpool->cgraph : NULL;
+    if (mode >= 2 && cgraph) {
+        int pos = -1;
+        for (int i = 0; i < cgraph->n_nodes; ++i) {
+            if (cgraph->nodes[i] == dst) {
+                pos = i;
+                break;
+            }
+        }
+        for (int i = pos + 1; pos >= 0 && i < cgraph->n_nodes && i <= pos + 32 && n_srcs < GGML_CPU_MOE_PREFETCH_MAX_SRC; ++i) {
+            const struct ggml_tensor * node = cgraph->nodes[i];
+            if (node->op != GGML_OP_MUL_MAT_ID || node->src[2] != ids || node->src[0]->ne[2] != n_as) {
+                continue;
+            }
+            const size_t sz = (size_t) n_used * node->src[0]->nb[2];
+            if (total + sz > budget) {
+                break;
+            }
+            total += sz;
+            srcs[n_srcs++] = node->src[0];
+        }
+    }
+
+    // spread the requests over the threads: each MADV_WILLNEED allocates the page cache pages and submits the reads
+    const uintptr_t page = (uintptr_t) sysconf(_SC_PAGESIZE);
+    int k = 0;
+    for (int s = 0; s < n_srcs; ++s) {
+        const struct ggml_tensor * t = srcs[s];
+        for (int a = 0; a < n_as; ++a) {
+            if (matrix_row_counts[a] == 0) {
+                continue;
+            }
+            if (k++ % params->nth != params->ith) {
+                continue;
+            }
+            const uintptr_t p = (uintptr_t) t->data + (uintptr_t) a * t->nb[2];
+            const uintptr_t b = p & ~(page - 1);
+            const uintptr_t e = (p + t->nb[2] + page - 1) & ~(page - 1);
+            (void) madvise((void *) b, e - b, MADV_WILLNEED);
+        }
+    }
+}
+#endif
+
 #define MMID_MATRIX_ROW(row_id, i1) matrix_rows[(row_id)*ids->ne[0]*ids->ne[1] + (i1)]
 
 struct mmid_row_mapping {
@@ -1818,6 +1919,10 @@ static void ggml_compute_forward_mul_mat_id(
     }
 
     ggml_barrier(params->threadpool);
+
+#if defined(__linux__)
+    ggml_cpu_moe_prefetch(params, dst, matrix_row_counts, n_as);
+#endif
 
     for (int cur_a = 0; cur_a < n_as; ++cur_a) {
         const int64_t cne1 = matrix_row_counts[cur_a];
