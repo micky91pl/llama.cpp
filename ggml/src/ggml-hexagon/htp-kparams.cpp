@@ -655,7 +655,9 @@ static bool htp_kparams_solve_gated_delta_net(
     const uint32_t n_hvx      = (std::min)(htp_session_n_hvx(sess), total_rows);
     const size_t   vtcm_size  = htp_session_vtcm_size(sess);
 
+    // chunked HMX prefill gives wrong results on Android v73 (same switch as the FP16 HMX matmul/FA kernels)
     const bool can_use_hmx = (opt_gdn_select >= 2) &&
+                             opt_hmx_f16 &&
                              (htp_session_n_hmx(sess) > 0) &&
                              (S_v % 64 == 0) &&
                              (n_tokens >= HTP_GDN_MIN_TOKENS) &&
