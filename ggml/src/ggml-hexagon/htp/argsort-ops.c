@@ -907,6 +907,38 @@ static void sort256_f32_hvx(uint8_t * values, uint8_t * indices, enum ggml_sort_
     bitonic_sort_generic_hvx(values, indices, 8, order == GGML_SORT_ORDER_ASC);
 }
 
+// Full sort of a row whose length is not a power of two (e.g. MoE router scores over 160 experts):
+// pad the power-of-two row buffer with values that sort last, run the HVX bitonic network and drop
+// the padding entries (padding can only tie with real +-inf values, so dropping keeps the order).
+// The scalar quicksort it replaces runs on VTCM data and is ~10x slower for such rows.
+// values/indices must have room for n_pad elements (the row buffers are sized to the padded length).
+static bool sort_padded_pow2_hvx(float * restrict values, int32_t * restrict indices, uint32_t n, uint32_t n_pad,
+                                 int32_t base, enum ggml_sort_order order) {
+    if (n == 0u || n >= n_pad || (n_pad != 32u && n_pad != 64u && n_pad != 128u && n_pad != 256u)) {
+        return false;
+    }
+    const float pad = (order == GGML_SORT_ORDER_ASC) ? INFINITY : -INFINITY;
+    for (uint32_t j = n; j < n_pad; j++) {
+        values[j] = pad;
+    }
+    switch (n_pad) {
+        case 32:  sort32_f32_hvx((uint8_t *) values, (uint8_t *) indices, order);  break;
+        case 64:  sort64_f32_hvx((uint8_t *) values, (uint8_t *) indices, order);  break;
+        case 128: sort128_f32_hvx((uint8_t *) values, (uint8_t *) indices, order); break;
+        default:  sort256_f32_hvx((uint8_t *) values, (uint8_t *) indices, order); break;
+    }
+    uint32_t o = 0;
+    for (uint32_t j = 0; j < n_pad && o < n; j++) {
+        const int32_t ix = indices[j];
+        if (ix < (int32_t) n) {
+            values[o]  = values[j];
+            indices[o] = ix + base;
+            o++;
+        }
+    }
+    return true;
+}
+
 static void merge_runs(
     const float * restrict in_val0, const int32_t * restrict in_idx0, uint32_t n0,
     const float * restrict in_val1, const int32_t * restrict in_idx1, uint32_t n1,
@@ -1060,12 +1092,15 @@ static void htp_sort_chunk_job(const htp_thread_t * th, unsigned int n, unsigned
             if (src0_f16) {
                 sort_unpack_f16_to_f32_inplace(values_buf, real_count);
             }
-            init_indices_ramp(indices_buf, real_count, chunk_base);
+            if (!sort_padded_pow2_hvx(values_buf, indices_buf, real_count, chunk_elems, (int32_t) chunk_base,
+                                      (enum ggml_sort_order) kparams->order)) {
+                init_indices_ramp(indices_buf, real_count, chunk_base);
 
-            if (kparams->order == GGML_SORT_ORDER_ASC) {
-                quicksort_values_indices_asc(values_buf, indices_buf, 0, real_count - 1);
-            } else {
-                quicksort_values_indices_desc(values_buf, indices_buf, 0, real_count - 1);
+                if (kparams->order == GGML_SORT_ORDER_ASC) {
+                    quicksort_values_indices_asc(values_buf, indices_buf, 0, real_count - 1);
+                } else {
+                    quicksort_values_indices_desc(values_buf, indices_buf, 0, real_count - 1);
+                }
             }
             htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) i);
         }
@@ -1230,7 +1265,7 @@ static inline void compute_row_sort(
             }
         } else if (ne00 == 512u || ne00 == 1024u) {
             bitonic_sort_vtcm((uint8_t *) cur_values, (uint8_t *) cur_indices, ne00 >> 5, true, order == GGML_SORT_ORDER_ASC);
-        } else {
+        } else if (!sort_padded_pow2_hvx(cur_values, cur_indices, ne00, chunk_elems, 0, order)) {
             init_indices_ramp(cur_indices, ne00, 0);
             if (order == GGML_SORT_ORDER_ASC) {
                 quicksort_values_indices_asc(cur_values, cur_indices, 0, (int) ne00 - 1);
