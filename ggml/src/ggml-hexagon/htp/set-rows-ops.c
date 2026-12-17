@@ -78,6 +78,53 @@ static __attribute__((noinline)) void set_rows_row_q8_0_f32(void * restrict dst,
     hvx_quantize_row_q8_0_f32(dst, (const float *) src, n);
 }
 
+// Q4_0 KV cache rows (same rounding as the CPU reference quantize_row_q4_0_ref). Scalar: KV writes are small.
+static inline void set_rows_quantize_block_q4_0(uint8_t * restrict y, const float * restrict x) {
+    float amax = 0.0f;
+    float max  = 0.0f;
+    for (int j = 0; j < 32; j++) {
+        const float v = x[j];
+        const float a = v < 0.0f ? -v : v;
+        if (a > amax) {
+            amax = a;
+            max  = v;
+        }
+    }
+    const float d  = max / -8.0f;
+    const float id = d != 0.0f ? 1.0f / d : 0.0f;
+
+    const __fp16 dh = (__fp16) d;
+    memcpy(y, &dh, sizeof(dh));
+    uint8_t * restrict qs = y + 2;
+    for (int j = 0; j < 16; j++) {
+        int x0 = (int) (int8_t) (x[j] * id + 8.5f);
+        int x1 = (int) (int8_t) (x[j + 16] * id + 8.5f);
+        x0 = x0 > 15 ? 15 : x0;
+        x1 = x1 > 15 ? 15 : x1;
+        qs[j] = (uint8_t) (x0 | (x1 << 4));
+    }
+}
+
+static __attribute__((noinline)) void set_rows_row_q4_0_f32(void * restrict dst, const void * restrict src, uint32_t n) {
+    const float * x = (const float *) src;
+    uint8_t *     y = (uint8_t *) dst;
+    for (uint32_t b = 0; b < n / 32; b++) {
+        set_rows_quantize_block_q4_0(y + b * 18, x + b * 32);
+    }
+}
+
+static __attribute__((noinline)) void set_rows_row_q4_0_f16(void * restrict dst, const void * restrict src, uint32_t n) {
+    const __fp16 * x = (const __fp16 *) src;
+    uint8_t *      y = (uint8_t *) dst;
+    float          tmp[32];
+    for (uint32_t b = 0; b < n / 32; b++) {
+        for (int j = 0; j < 32; j++) {
+            tmp[j] = (float) x[b * 32 + j];
+        }
+        set_rows_quantize_block_q4_0(y + b * 18, tmp);
+    }
+}
+
 static __attribute__((noinline)) void set_rows_row_f32_f16(void * restrict dst, const void * restrict src, uint32_t n) {
     hvx_copy_f32_f16_uu((uint8_t *) dst, (const uint8_t *) src, n);
 }
@@ -281,6 +328,7 @@ int op_set_rows(struct htp_ops_context * octx) {
             case HTP_TYPE_F32:  srctx.compute = set_rows_row_f32_f32;  break;
             case HTP_TYPE_F16:  srctx.compute = set_rows_row_f16_f32;  break;
             case HTP_TYPE_Q8_0: srctx.compute = set_rows_row_q8_0_f32; break;
+            case HTP_TYPE_Q4_0: srctx.compute = set_rows_row_q4_0_f32; break;
             default:            return HTP_STATUS_NO_SUPPORT;
         }
     } else if (octx->src[0]->type == HTP_TYPE_F16) {
@@ -288,6 +336,7 @@ int op_set_rows(struct htp_ops_context * octx) {
             case HTP_TYPE_F32:  srctx.compute = set_rows_row_f32_f16;  break;
             case HTP_TYPE_F16:  srctx.compute = set_rows_row_f16_f16;  break;
             case HTP_TYPE_Q8_0: srctx.compute = set_rows_row_q8_0_f16; break;
+            case HTP_TYPE_Q4_0: srctx.compute = set_rows_row_q4_0_f16; break;
             default:            return HTP_STATUS_NO_SUPPORT;
         }
     } else {
