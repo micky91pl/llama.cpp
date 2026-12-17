@@ -1229,6 +1229,49 @@ void htp_lower_graph(const struct ggml_hexagon_session * sess, const struct ggml
         }
     }
 
+    // keep the inputs of ARGSORT/TOP_K back to the router matmul in F32: in F16, close expert scores swap places
+    {
+        size_t                           n_protected = 0;
+        std::vector<const ggml_tensor *> walk;
+        std::vector<int>                 walk_depth;
+        for (const htp_opnode & node : nodes) {
+            if (node.opcode != HTP_OP_ARGSORT && node.opcode != HTP_OP_TOP_K && node.opcode != HTP_OP_TOP_K_MASK) {
+                continue;
+            }
+            if (!node.inputs.empty() && node.inputs[0]) {
+                walk.push_back(node.inputs[0]);
+                walk_depth.push_back(0);
+            }
+        }
+        while (!walk.empty()) {
+            const ggml_tensor * t     = walk.back();
+            const int           depth = walk_depth.back();
+            walk.pop_back();
+            walk_depth.pop_back();
+            const int rid = ctx.root_map.find(htp_tensor_root(t));
+            if (rid < 0) {
+                continue;
+            }
+            if (ctx.root_safe_class[rid]) {
+                ctx.root_safe_class[rid] = 0;
+                ++n_protected;
+            }
+            const htp_opnode * owner = ctx.find_owner_rid(rid);
+            if (!owner || depth >= 8 || htp_lower_is_mm_opcode(owner->opcode)) {
+                continue;
+            }
+            for (const ggml_tensor * inp : owner->inputs) {
+                if (inp && inp->type == GGML_TYPE_F32) {
+                    walk.push_back(inp);
+                    walk_depth.push_back(depth + 1);
+                }
+            }
+        }
+        if (n_protected > 0) {
+            HEX_VERBOSE("ggml-hex: lower: %zu expert selection tensors kept in F32\n", n_protected);
+        }
+    }
+
     auto is_f16_tensor = [&](const ggml_tensor * t) -> bool {
         return t && (htp_effective_type(t) == GGML_TYPE_F16 || ggml_hexagon_tensor_is_lowered_f16(htp_tensor_root(t)));
     };
