@@ -443,6 +443,8 @@ static bool htp_kparams_solve_flash_attn(
         const uint32_t DV_pad = hex_round_up(DV, 64);
         const bool use_w8a8 = (opt_fa_select >= 3 && k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q8_0 &&
                                DK % 32 == 0 && DV % 32 == 0 && DK <= 768);
+        // FP16 HMX flash attention gives wrong results on some v73 devices: fall through to HVX unless allowed
+        if (use_w8a8 || opt_hmx_f16) {
         const bool has_mask       = (mask != nullptr);
         const bool mask_broadcast = (has_mask && mask->ne[2] == 1);
 
@@ -495,6 +497,7 @@ static bool htp_kparams_solve_flash_attn(
             }
             return true;
         }
+        } // use_w8a8 || opt_hmx_f16
     }
 
     const uint32_t n_kv_blocks = (k->ne[1] + 64 - 1) / 64;
@@ -650,7 +653,9 @@ static bool htp_kparams_solve_gated_delta_net(
     const uint32_t n_hvx          = (std::min)(htp_session_n_hvx(sess), (std::max)(1u, nrows_per_mdev));
     const size_t   vtcm_size      = htp_session_vtcm_size(sess);
 
+    // chunked HMX prefill gives wrong results on Android v73 (same switch as the FP16 HMX matmul/FA kernels)
     const bool can_use_hmx = (opt_gdn_select >= 2) &&
+                             opt_hmx_f16 &&
                              (htp_session_n_hmx(sess) > 0) &&
                              (S_v % 64 == 0) &&
                              (n_tokens >= HTP_GDN_MIN_TOKENS) &&
@@ -873,6 +878,10 @@ static bool htp_kparams_solve_hmx_mm(
         ne00_padded >= (int) min_k && (ne00_padded % min_k) == 0) {
         kernel_type = (is_batched && !is_matmul_id) ? HTP_MM_KERNEL_HMX_W8A8_BATCHED : HTP_MM_KERNEL_HMX_W8A8_2D;
     }
+    // FP16 HMX matmul gives wrong results on some v73 devices: leave such ops to HVX unless allowed
+    if (!opt_hmx_f16 && !htp_mm_kernel_is_hmx_w8a8(kernel_type)) {
+        return false;
+    }
 
     // unscaled NVFP4/F8_E4M3 weights can overflow FP16 HMX accumulation
     const bool has_fused_scale = (scale_size > 0);
@@ -923,7 +932,7 @@ static bool htp_kparams_solve_hmx_mm(
         const uint8_t solve_ktype = htp_mm_kernel_is_hmx_w8a8(kernel_type) ? kernel_type : HTP_MM_KERNEL_HMX_F16_2D;
         if (is_glu) {
             if (!htp_mm_hmx_solve_2d_params_glu(solve_ktype, wtype, ne00_padded, ne01_padded, m_for_solver_padded, cost_m, n_hvx, pipeline, aligned_tile_size, res_out_elem_size, scale_size, norm_size, vtcm_budget, &m_chunk, &n_chunk, &act_hvx_selected, &vtcm_size)) {
-                if (htp_mm_kernel_is_hmx_w8a8(kernel_type) && !(needs_scale && !has_fused_scale)) {
+                if (opt_hmx_f16 && htp_mm_kernel_is_hmx_w8a8(kernel_type) && !(needs_scale && !has_fused_scale)) {
                     kernel_type = HTP_MM_KERNEL_HMX_F16_2D;
                     if (!htp_mm_hmx_solve_2d_params_glu(HTP_MM_KERNEL_HMX_F16_2D, wtype, ne00_padded, ne01_padded, m_for_solver_padded, cost_m, n_hvx, pipeline, aligned_tile_size, res_out_elem_size, scale_size, norm_size, vtcm_budget, &m_chunk, &n_chunk, &act_hvx_selected, &vtcm_size)) {
                         return false;
@@ -933,7 +942,7 @@ static bool htp_kparams_solve_hmx_mm(
                 }
             }
         } else if (!htp_mm_hmx_solve_2d_params_ex_scaled(solve_ktype, wtype, ne00_padded, m_id_rows, ne01_padded, m_for_solver_padded, cost_m, n_hvx, pipeline, is_matmul_id, aligned_tile_size, bias_size, scale_size, norm_size, res_in_elem_size, res_out_elem_size, vtcm_budget, &m_chunk, &n_chunk, &act_hvx_selected, &vtcm_size)) {
-            if (htp_mm_kernel_is_hmx_w8a8(kernel_type) && !(needs_scale && !has_fused_scale)) {
+            if (opt_hmx_f16 && htp_mm_kernel_is_hmx_w8a8(kernel_type) && !(needs_scale && !has_fused_scale)) {
                 kernel_type = f16_kernel_type;
                 if (!htp_mm_hmx_solve_2d_params_ex_scaled(HTP_MM_KERNEL_HMX_F16_2D, wtype, ne00_padded, m_id_rows, ne01_padded, m_for_solver_padded, cost_m, n_hvx, pipeline, is_matmul_id, aligned_tile_size, bias_size, scale_size, norm_size, res_in_elem_size, res_out_elem_size, vtcm_budget, &m_chunk, &n_chunk, &act_hvx_selected, &vtcm_size)) {
                     return false;
