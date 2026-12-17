@@ -154,6 +154,11 @@ struct hmx_fa_context {
     const struct htp_tensor *      v;
     bool         pipeline;  // true when n_kv_blocks >= FA_MIN_KV_BLOCKS && n_hvx >= 2
     bool         is_w8a8;
+    bool         fast_vprep;  // HTP_FA_FLAG_FAST_VPREP
+    bool         sfm_kprep;   // HTP_FA_FLAG_SFM_KPREP
+    bool         q4_packed;   // HTP_FA_FLAG_Q4_PACKED
+    bool         sfm_fast;    // HTP_FA_FLAG_SFM_FAST
+    bool         aligned_ld;  // HTP_FA_FLAG_ALIGNED_LD
     uint32_t     n_hvx;
 
     // Op parameters
@@ -2388,7 +2393,11 @@ static void fa_w8a8_k_prep_thread(const htp_thread_t * th, unsigned int n, unsig
         uint8_t *       dst_wt    = (uint8_t *) factx->vtcm_k_tiles[buf_idx] + (size_t) ct * n_dot * HMX_W8A8_WT_TILE_SIZE;
         float *         dst_sc    = factx->vtcm_k_scales[buf_idx] + (size_t) ct * HMX_W8A8_TILE_N_COLS;
         HVX_Vector *    bias_out  = (HVX_Vector *) (factx->vtcm_k_bias[buf_idx] + (size_t) ct * 2 * HMX_W8A8_BIAS_BANK_SIZE);
-        if (factx->k->type == HTP_TYPE_Q4_0) {
+        if (factx->k->type == HTP_TYPE_Q4_0 && factx->q4_packed && factx->aligned_ld) {
+            hmx_fa_w8a8_k_prep_tile_q4_0_packed_aligned(k_raw, dst_wt, dst_sc, bias_out, valid_rows, n_dot, factx->k_raw_row_padded);
+        } else if (factx->k->type == HTP_TYPE_Q4_0 && factx->q4_packed) {
+            hmx_fa_w8a8_k_prep_tile_q4_0_packed(k_raw, dst_wt, dst_sc, bias_out, valid_rows, n_dot, factx->k_raw_row_padded);
+        } else if (factx->k->type == HTP_TYPE_Q4_0) {
             hmx_fa_w8a8_k_prep_tile_q4_0(k_raw, dst_wt, dst_sc, bias_out, valid_rows, n_dot, factx->k_raw_row_padded);
         } else {
             hmx_fa_w8a8_k_prep_tile(k_raw, dst_wt, dst_sc, bias_out, valid_rows, n_dot, factx->k_raw_row_padded);
@@ -2539,7 +2548,17 @@ static void fa_w8a8_v_prep_thread(const htp_thread_t * th, unsigned int n, unsig
         uint8_t *       dst_wt   = (uint8_t *) args->v_tiles_dst + (size_t) dv_tile * n_col_tiles * HMX_W8A8_WT_TILE_SIZE;
         float *         dst_sc   = factx->vtcm_v_scales[buf_idx] + (size_t) dv_tile * HMX_W8A8_TILE_N_COLS;
         HVX_Vector *    bias_out = (HVX_Vector *) (factx->vtcm_v_bias[buf_idx] + (size_t) dv_tile * 2 * HMX_W8A8_BIAS_BANK_SIZE);
-        if (v_q4) {
+        if (factx->fast_vprep) {
+            if (v_q4 && factx->q4_packed && factx->aligned_ld) {
+                hmx_fa_w8a8_v_prep_tile_q4_0_fast_packed_aligned(v_base, dst_wt, dst_sc, bias_out, kv_rows, n_col_tiles, factx->v_raw_row_padded);
+            } else if (v_q4 && factx->q4_packed) {
+                hmx_fa_w8a8_v_prep_tile_q4_0_fast_packed(v_base, dst_wt, dst_sc, bias_out, kv_rows, n_col_tiles, factx->v_raw_row_padded);
+            } else if (v_q4) {
+                hmx_fa_w8a8_v_prep_tile_q4_0_fast(v_base, dst_wt, dst_sc, bias_out, kv_rows, n_col_tiles, factx->v_raw_row_padded);
+            } else {
+                hmx_fa_w8a8_v_prep_tile_fast(v_base, dst_wt, dst_sc, bias_out, kv_rows, n_col_tiles, factx->v_raw_row_padded);
+            }
+        } else if (v_q4) {
             hmx_fa_w8a8_v_prep_tile_q4_0(v_base, dst_wt, dst_sc, bias_out, kv_rows, n_col_tiles, factx->v_raw_row_padded);
         } else {
             hmx_fa_w8a8_v_prep_tile(v_base, dst_wt, dst_sc, bias_out, kv_rows, n_col_tiles, factx->v_raw_row_padded);
@@ -4459,6 +4478,194 @@ static __attribute__((noinline)) void fa_w8a8_decode_s_quad_rows_cap(
     }
 }
 
+// HTP_FA_FLAG_SFM_FAST: same results as above, without the pipeline/unroll pragmas and with the 4 rows of a quad in one pass, so the rows can be scheduled together
+
+static __attribute__((noinline)) void fa_w8a8_decode_s_quad_rows_fast(
+    const uint8_t * restrict tile_base,
+    const float * restrict   dw_base,
+    HVX_Vector * restrict    row_buf0,
+    HVX_Vector * restrict    row_buf1,
+    HVX_Vector * restrict    row_buf2,
+    HVX_Vector * restrict    row_buf3,
+    size_t                   kv_rows,
+    HVX_Vector               v_da4
+) {
+    const HVX_Vector v_da0   = hvx_vec_repl_f32(v_da4);
+    const HVX_Vector v_da1   = hvx_vec_repl_f32(Q6_V_vror_VR(v_da4, 4));
+    const HVX_Vector v_da2   = hvx_vec_repl_f32(Q6_V_vror_VR(v_da4, 8));
+    const HVX_Vector v_da3   = hvx_vec_repl_f32(Q6_V_vror_VR(v_da4, 12));
+    const HVX_Vector sign_80 = Q6_Vb_vsplat_R(0x80);
+
+    const size_t n_full = kv_rows / 64;   // chunks with both 32-col halves present
+    for (size_t ci = 0; ci < n_full; ++ci) {
+        const size_t c = ci * 64;
+        HVX_Vector s0_lo, s1_lo, s2_lo, s3_lo, s0_hi, s1_hi, s2_hi, s3_hi;
+        hmx_fa_w8a8_eval_s_tile_quad(tile_base, dw_base, c, v_da0, v_da1, v_da2, v_da3, sign_80,
+                                     &s0_lo, &s1_lo, &s2_lo, &s3_lo);
+        hmx_fa_w8a8_eval_s_tile_quad(tile_base, dw_base, c + 32, v_da0, v_da1, v_da2, v_da3, sign_80,
+                                     &s0_hi, &s1_hi, &s2_hi, &s3_hi);
+        row_buf0[ci] = hvx_vec_f32_to_f16(s0_lo, s0_hi);
+        row_buf1[ci] = hvx_vec_f32_to_f16(s1_lo, s1_hi);
+        row_buf2[ci] = hvx_vec_f32_to_f16(s2_lo, s2_hi);
+        row_buf3[ci] = hvx_vec_f32_to_f16(s3_lo, s3_hi);
+    }
+
+    if (n_full * 64 < kv_rows) {
+        const size_t c  = n_full * 64;
+        const size_t ci = n_full;
+        HVX_Vector s0_lo, s1_lo, s2_lo, s3_lo;
+        hmx_fa_w8a8_eval_s_tile_quad(tile_base, dw_base, c, v_da0, v_da1, v_da2, v_da3, sign_80,
+                                     &s0_lo, &s1_lo, &s2_lo, &s3_lo);
+        HVX_Vector s0_hi = Q6_V_vzero();
+        HVX_Vector s1_hi = Q6_V_vzero();
+        HVX_Vector s2_hi = Q6_V_vzero();
+        HVX_Vector s3_hi = Q6_V_vzero();
+        if (c + 32 < kv_rows) {
+            hmx_fa_w8a8_eval_s_tile_quad(tile_base, dw_base, c + 32, v_da0, v_da1, v_da2, v_da3, sign_80,
+                                         &s0_hi, &s1_hi, &s2_hi, &s3_hi);
+        }
+        row_buf0[ci] = hvx_vec_f32_to_f16(s0_lo, s0_hi);
+        row_buf1[ci] = hvx_vec_f32_to_f16(s1_lo, s1_hi);
+        row_buf2[ci] = hvx_vec_f32_to_f16(s2_lo, s2_hi);
+        row_buf3[ci] = hvx_vec_f32_to_f16(s3_lo, s3_hi);
+    }
+}
+
+// Broadcast mask, no ALiBi, both rows valid (r + 1 < n_rows_g): mask rows resolved once, no per-chunk branches.
+static __attribute__((noinline)) void fa_w8a8_mask_and_rowmax_pair_bcast_fast(
+    const __fp16 * restrict  mask_row0,
+    const __fp16 * restrict  mask_row1,
+    HVX_Vector * restrict    row_buf0,
+    HVX_Vector * restrict    row_buf1,
+    size_t                   kv_rows,
+    HVX_Vector *             v_rowmax0_out,
+    HVX_Vector *             v_rowmax1_out
+) {
+    const HVX_Vector v_neg_inf   = Q6_Vh_vsplat_R(0xfbff);
+    const HVX_Vector v_threshold = Q6_Vh_vsplat_R(0xcc00); // fp16 -16.0
+    const HVX_Vector v_log2e     = hvx_vec_splat_f16(EXP_LOG2E_F);
+
+    HVX_Vector v_s_rowmax0 = v_neg_inf;
+    HVX_Vector v_s_rowmax1 = v_neg_inf;
+
+    const size_t n_full = kv_rows / 64;
+    for (size_t ci = 0; ci < n_full; ++ci) {
+        const HVX_Vector v_mask0 = ((const HVX_Vector *) mask_row0)[ci];
+        const HVX_Vector v_mask1 = ((const HVX_Vector *) mask_row1)[ci];
+
+        const HVX_VectorPred q_keep0 = Q6_Q_vcmp_gt_VhfVhf(v_mask0, v_threshold);
+        const HVX_VectorPred q_keep1 = Q6_Q_vcmp_gt_VhfVhf(v_mask1, v_threshold);
+        const HVX_Vector v_r0 = Q6_V_vmux_QVV(q_keep0, hvx_vec_add_f16_f16(row_buf0[ci], hvx_vec_mul_f16_f16(v_mask0, v_log2e)), v_neg_inf);
+        const HVX_Vector v_r1 = Q6_V_vmux_QVV(q_keep1, hvx_vec_add_f16_f16(row_buf1[ci], hvx_vec_mul_f16_f16(v_mask1, v_log2e)), v_neg_inf);
+        row_buf0[ci] = v_r0;
+        row_buf1[ci] = v_r1;
+        v_s_rowmax0  = Q6_Vhf_vmax_VhfVhf(v_s_rowmax0, v_r0);
+        v_s_rowmax1  = Q6_Vhf_vmax_VhfVhf(v_s_rowmax1, v_r1);
+    }
+
+    if (n_full * 64 < kv_rows) {
+        const size_t         ci          = n_full;
+        const size_t         ne          = kv_rows - n_full * 64;
+        const HVX_VectorPred q_tail_keep = Q6_Q_vsetq2_R(ne * sizeof(__fp16));
+        const HVX_Vector     v_mask0     = ((const HVX_Vector *) mask_row0)[ci];
+        const HVX_Vector     v_mask1     = ((const HVX_Vector *) mask_row1)[ci];
+
+        const HVX_VectorPred q_keep0 = Q6_Q_and_QQ(Q6_Q_vcmp_gt_VhfVhf(v_mask0, v_threshold), q_tail_keep);
+        const HVX_VectorPred q_keep1 = Q6_Q_and_QQ(Q6_Q_vcmp_gt_VhfVhf(v_mask1, v_threshold), q_tail_keep);
+        const HVX_Vector v_r0 = Q6_V_vmux_QVV(q_keep0, hvx_vec_add_f16_f16(row_buf0[ci], hvx_vec_mul_f16_f16(v_mask0, v_log2e)), v_neg_inf);
+        const HVX_Vector v_r1 = Q6_V_vmux_QVV(q_keep1, hvx_vec_add_f16_f16(row_buf1[ci], hvx_vec_mul_f16_f16(v_mask1, v_log2e)), v_neg_inf);
+        row_buf0[ci] = v_r0;
+        row_buf1[ci] = v_r1;
+        v_s_rowmax0  = Q6_Vhf_vmax_VhfVhf(v_s_rowmax0, v_r0);
+        v_s_rowmax1  = Q6_Vhf_vmax_VhfVhf(v_s_rowmax1, v_r1);
+    }
+
+    *v_rowmax0_out = hvx_vec_reduce_max_f16(v_s_rowmax0);
+    *v_rowmax1_out = hvx_vec_reduce_max_f16(v_s_rowmax1);
+}
+
+static __attribute__((always_inline)) inline void fa_w8a8_exp_quant_chunk4(
+    HVX_Vector * restrict row_buf0, HVX_Vector * restrict row_buf1,
+    HVX_Vector * restrict row_buf2, HVX_Vector * restrict row_buf3,
+    uint8_t * restrict p_row64_base, uint32_t rg, size_t ci, const bool write_hi,
+    HVX_Vector v_smax0, HVX_Vector v_smax1, HVX_Vector v_smax2, HVX_Vector v_smax3,
+    HVX_Vector v_sc0, HVX_Vector v_sc1, HVX_Vector v_sc2, HVX_Vector v_sc3,
+    HVX_Vector * v_sum0, HVX_Vector * v_sum1, HVX_Vector * v_sum2, HVX_Vector * v_sum3
+) {
+    const uint32_t kt = (uint32_t) (ci * 2);
+
+    const HVX_Vector p0 = hvx_vec_exp2_neg_f16(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(row_buf0[ci], v_smax0)));
+    const HVX_Vector p1 = hvx_vec_exp2_neg_f16(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(row_buf1[ci], v_smax1)));
+    const HVX_Vector p2 = hvx_vec_exp2_neg_f16(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(row_buf2[ci], v_smax2)));
+    const HVX_Vector p3 = hvx_vec_exp2_neg_f16(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(row_buf3[ci], v_smax3)));
+
+    HVX_VectorPair vp0 = hvx_vec_f16_to_f32_shuff(p0);
+    HVX_VectorPair vp1 = hvx_vec_f16_to_f32_shuff(p1);
+    HVX_VectorPair vp2 = hvx_vec_f16_to_f32_shuff(p2);
+    HVX_VectorPair vp3 = hvx_vec_f16_to_f32_shuff(p3);
+    *v_sum0 = Q6_Vqf32_vadd_Vqf32Vqf32(*v_sum0, Q6_Vqf32_vadd_VsfVsf(Q6_V_lo_W(vp0), Q6_V_hi_W(vp0)));
+    *v_sum1 = Q6_Vqf32_vadd_Vqf32Vqf32(*v_sum1, Q6_Vqf32_vadd_VsfVsf(Q6_V_lo_W(vp1), Q6_V_hi_W(vp1)));
+    *v_sum2 = Q6_Vqf32_vadd_Vqf32Vqf32(*v_sum2, Q6_Vqf32_vadd_VsfVsf(Q6_V_lo_W(vp2), Q6_V_hi_W(vp2)));
+    *v_sum3 = Q6_Vqf32_vadd_Vqf32Vqf32(*v_sum3, Q6_Vqf32_vadd_VsfVsf(Q6_V_lo_W(vp3), Q6_V_hi_W(vp3)));
+
+    hmx_fa_w8a8_pack_p_quad_u8_sm(p_row64_base, kt, rg, write_hi,
+                                  hvx_vec_mul_f16_f16(p0, v_sc0), hvx_vec_mul_f16_f16(p1, v_sc1),
+                                  hvx_vec_mul_f16_f16(p2, v_sc2), hvx_vec_mul_f16_f16(p3, v_sc3));
+}
+
+// exp + row sums + P quantization of 4 rows in a single pass over the row buffers.
+static __attribute__((noinline)) void fa_w8a8_exp_quant_quad_fused(
+    HVX_Vector * restrict row_buf0,
+    HVX_Vector * restrict row_buf1,
+    HVX_Vector * restrict row_buf2,
+    HVX_Vector * restrict row_buf3,
+    uint8_t * restrict    p_row64_base,
+    uint32_t              rg,
+    size_t                kv_rows,
+    uint32_t              n_col_tiles,
+    HVX_Vector            v_smax0,
+    HVX_Vector            v_smax1,
+    HVX_Vector            v_smax2,
+    HVX_Vector            v_smax3,
+    HVX_Vector            v_rmp4,
+    float * restrict      rowsum_dst
+) {
+    const HVX_Vector v_neg_inf = Q6_Vh_vsplat_R(0xfbff);
+    const HVX_Vector v_255_hf  = hvx_vec_splat_f16(255.0f);
+    const HVX_Vector v_sc0     = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VhfVhf(v_smax0, v_neg_inf), v_255_hf, Q6_V_vzero());
+    const HVX_Vector v_sc1     = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VhfVhf(v_smax1, v_neg_inf), v_255_hf, Q6_V_vzero());
+    const HVX_Vector v_sc2     = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VhfVhf(v_smax2, v_neg_inf), v_255_hf, Q6_V_vzero());
+    const HVX_Vector v_sc3     = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VhfVhf(v_smax3, v_neg_inf), v_255_hf, Q6_V_vzero());
+
+    HVX_Vector v_sum0 = Q6_V_vzero();
+    HVX_Vector v_sum1 = Q6_V_vzero();
+    HVX_Vector v_sum2 = Q6_V_vzero();
+    HVX_Vector v_sum3 = Q6_V_vzero();
+
+    // chunks ci < n_col_tiles / 2 fill both 32-col P tiles; an odd last tile gets only the low one
+    const size_t n_chunks = (kv_rows + 63) / 64;
+    const size_t n_hi     = hex_smin((size_t) (n_col_tiles / 2), n_chunks);
+    for (size_t ci = 0; ci < n_hi; ++ci) {
+        fa_w8a8_exp_quant_chunk4(row_buf0, row_buf1, row_buf2, row_buf3, p_row64_base, rg, ci, true,
+                                 v_smax0, v_smax1, v_smax2, v_smax3, v_sc0, v_sc1, v_sc2, v_sc3,
+                                 &v_sum0, &v_sum1, &v_sum2, &v_sum3);
+    }
+    for (size_t ci = n_hi; ci < n_chunks; ++ci) {
+        fa_w8a8_exp_quant_chunk4(row_buf0, row_buf1, row_buf2, row_buf3, p_row64_base, rg, ci, false,
+                                 v_smax0, v_smax1, v_smax2, v_smax3, v_sc0, v_sc1, v_sc2, v_sc3,
+                                 &v_sum0, &v_sum1, &v_sum2, &v_sum3);
+    }
+
+    HVX_Vector_x4 sums;
+    sums.v[0] = Q6_Vsf_equals_Vqf32(v_sum0);
+    sums.v[1] = Q6_Vsf_equals_Vqf32(v_sum1);
+    sums.v[2] = Q6_Vsf_equals_Vqf32(v_sum2);
+    sums.v[3] = Q6_Vsf_equals_Vqf32(v_sum3);
+
+    const HVX_Vector v_sum4 = hvx_vec_mul_f32_f32(hvx_vec_reduce_sum_f32x4(sums), v_rmp4);
+    hvx_vec_store_u(rowsum_dst, 4 * sizeof(float), v_sum4);
+}
+
 static __attribute__((always_inline)) inline void fa_w8a8_softmax_impl(
     const htp_thread_t * th, unsigned int n, unsigned int i, void * data,
     const bool has_mask,
@@ -4510,6 +4717,7 @@ static __attribute__((always_inline)) inline void fa_w8a8_softmax_impl(
     float *         s_rowmax  = (float *) factx->vtcm_s_rowmax;
     float *         p_rowsum  = (float *) factx->vtcm_p_rowsum;
     const uint32_t  n_ct      = (uint32_t) args->n_col_tiles;
+    const bool      sfm_fast  = factx->sfm_fast;
 
     for (size_t r_vec_idx = vec_start; r_vec_idx < vec_end; ++r_vec_idx) {
         factx->vtcm_s_rowmax[r_vec_idx * 2 + 0] = factx->vtcm_m_vec[r_vec_idx * 2 + 0];
@@ -4545,7 +4753,12 @@ static __attribute__((always_inline)) inline void fa_w8a8_softmax_impl(
                 fa_bias_pair_issue(&bpa, 0, bias_mode == HTP_FA_BIAS_F32);
             }
 
-            if (has_softcap) {
+            if (!has_softcap && sfm_fast) {
+                fa_w8a8_decode_s_quad_rows_fast(
+                    tile_base, dw_base,
+                    my_row_buf0, my_row_buf1, my_row_buf2, my_row_buf3,
+                    kv_rows, v_da4);
+            } else if (has_softcap) {
                 fa_w8a8_decode_s_quad_rows_cap(
                     tile_base, dw_base,
                     my_row_buf0, my_row_buf1, my_row_buf2, my_row_buf3,
@@ -4560,15 +4773,35 @@ static __attribute__((always_inline)) inline void fa_w8a8_softmax_impl(
             const HVX_Vector v_neg_inf    = Q6_Vh_vsplat_R(0xfbff);
             const __fp16 *   slopes_row64 = args->slopes + r_vec_idx * 64;
             HVX_Vector v_smax0, v_smax1, v_smax2, v_smax3;
-            fa_w8a8_mask_and_rowmax_pair(
-                factx, args, my_row_buf0, my_row_buf1,
-                r + 0, r_vec_off + 0, n_rows_g, kv_rows, slopes_row64,
-                &v_smax0, &v_smax1, has_mask, mask_broadcast, is_g1, has_alibi, bias_mode, &bpa, has_pair_b ? &bpb : NULL);
-            if (has_pair_b) {
+            // the broadcast-mask fast path does not handle the indexed bias
+            const bool bcast_fast = sfm_fast && !bias_mode && has_mask && mask_broadcast && !has_alibi && args->mask_vtcm != NULL;
+            if (bcast_fast && r + 1 < n_rows_g) {
+                const size_t qi0 = is_g1 ? (r + 0) : fastdiv(r + 0, &factx->div_G);
+                const size_t qi1 = is_g1 ? (r + 1) : fastdiv(r + 1, &factx->div_G);
+                fa_w8a8_mask_and_rowmax_pair_bcast_fast(
+                    args->mask_vtcm + qi0 * args->mask_vtcm_row_stride,
+                    args->mask_vtcm + qi1 * args->mask_vtcm_row_stride,
+                    my_row_buf0, my_row_buf1, kv_rows, &v_smax0, &v_smax1);
+            } else {
                 fa_w8a8_mask_and_rowmax_pair(
-                    factx, args, my_row_buf2, my_row_buf3,
-                    r + 2, r_vec_off + 2, n_rows_g, kv_rows, slopes_row64,
-                    &v_smax2, &v_smax3, has_mask, mask_broadcast, is_g1, has_alibi, bias_mode, &bpb, NULL);
+                    factx, args, my_row_buf0, my_row_buf1,
+                    r + 0, r_vec_off + 0, n_rows_g, kv_rows, slopes_row64,
+                    &v_smax0, &v_smax1, has_mask, mask_broadcast, is_g1, has_alibi, bias_mode, &bpa, has_pair_b ? &bpb : NULL);
+            }
+            if (has_pair_b) {
+                if (bcast_fast && r + 3 < n_rows_g) {
+                    const size_t qi2 = is_g1 ? (r + 2) : fastdiv(r + 2, &factx->div_G);
+                    const size_t qi3 = is_g1 ? (r + 3) : fastdiv(r + 3, &factx->div_G);
+                    fa_w8a8_mask_and_rowmax_pair_bcast_fast(
+                        args->mask_vtcm + qi2 * args->mask_vtcm_row_stride,
+                        args->mask_vtcm + qi3 * args->mask_vtcm_row_stride,
+                        my_row_buf2, my_row_buf3, kv_rows, &v_smax2, &v_smax3);
+                } else {
+                    fa_w8a8_mask_and_rowmax_pair(
+                        factx, args, my_row_buf2, my_row_buf3,
+                        r + 2, r_vec_off + 2, n_rows_g, kv_rows, slopes_row64,
+                        &v_smax2, &v_smax3, has_mask, mask_broadcast, is_g1, has_alibi, bias_mode, &bpb, NULL);
+                }
             } else {
                 v_smax2 = v_neg_inf;
                 v_smax3 = v_neg_inf;
@@ -4618,11 +4851,19 @@ static __attribute__((always_inline)) inline void fa_w8a8_softmax_impl(
 
             hvx_vec_store_u(p_scales + r, 4 * sizeof(float), hvx_vec_mul_f32_f32(v_rmp4, hvx_vec_splat_f32(1.0f / 255.0f)));
 
-            fa_w8a8_exp_quant_quad(
-                my_row_buf0, my_row_buf1, my_row_buf2, my_row_buf3,
-                p_row64_base, rg, kv_rows, n_ct,
-                v_smax0, v_smax1, v_smax2, v_smax3,
-                v_rmp4, p_rowsum + r);
+            if (sfm_fast) {
+                fa_w8a8_exp_quant_quad_fused(
+                    my_row_buf0, my_row_buf1, my_row_buf2, my_row_buf3,
+                    p_row64_base, rg, kv_rows, n_ct,
+                    v_smax0, v_smax1, v_smax2, v_smax3,
+                    v_rmp4, p_rowsum + r);
+            } else {
+                fa_w8a8_exp_quant_quad(
+                    my_row_buf0, my_row_buf1, my_row_buf2, my_row_buf3,
+                    p_row64_base, rg, kv_rows, n_ct,
+                    v_smax0, v_smax1, v_smax2, v_smax3,
+                    v_rmp4, p_rowsum + r);
+            }
         }
 
         HVX_Vector m_prev_v0 = factx->vtcm_m_vec[r_vec_idx * 2 + 0];
@@ -4689,13 +4930,7 @@ static void fa_w8a8_softmax_thread_bias_f32(const htp_thread_t * th, unsigned in
     fa_w8a8_softmax_impl(th, n, i, data, true, true, args->G == 1, args->has_alibi, factx->has_softcap, HTP_FA_BIAS_F32);
 }
 
-static void fa_phase_softmax_and_build_d(struct hmx_fa_context * factx,
-                                         fa_softmax_args_t *     sargs,
-                                         size_t                  n_row_tiles,
-                                         size_t                  n_row_tiles_g_br) {
-    work_queue_t wp = factx->octx->ctx->hvx_queue;
-    const size_t n_row_vec_cnt = hmx_ceil_div(sargs->n_rows_g, 64);
-
+static work_queue_func_t fa_pick_softmax_fn(const struct hmx_fa_context * factx, const fa_softmax_args_t * sargs) {
     work_queue_func_t softmax_fn;
     if (factx->is_w8a8) {
         softmax_fn = fa_w8a8_softmax_thread;
@@ -4718,6 +4953,17 @@ static void fa_phase_softmax_and_build_d(struct hmx_fa_context * factx,
             }
         }
     }
+    return softmax_fn;
+}
+
+static void fa_phase_softmax_and_build_d(struct hmx_fa_context * factx,
+                                         fa_softmax_args_t *     sargs,
+                                         size_t                  n_row_tiles,
+                                         size_t                  n_row_tiles_g_br) {
+    work_queue_t wp = factx->octx->ctx->hvx_queue;
+    const size_t n_row_vec_cnt = hmx_ceil_div(sargs->n_rows_g, 64);
+
+    work_queue_func_t softmax_fn = fa_pick_softmax_fn(factx, sargs);
 
     if (factx->bias_mode != HTP_FA_BIAS_NONE) {
         const bool bias_f32 = (factx->bias_mode == HTP_FA_BIAS_F32);
@@ -4734,6 +4980,37 @@ static void fa_phase_softmax_and_build_d(struct hmx_fa_context * factx,
         sargs->thread_div = init_fastdiv_values(n_use);
     }
     work_queue_run(wp, softmax_fn, sargs, n_use);
+}
+
+// decode: the softmax uses one HVX thread, so run it on thread 0 while the other threads do the K prep of the next KV block (separate buffers)
+typedef struct {
+    fa_softmax_args_t * sargs;
+    work_queue_func_t   softmax_fn;
+    fa_k_int_args_t *   kargs;
+} fa_sfm_kprep_args_t;
+
+static void fa_sfm_kprep_thread(const htp_thread_t * th, unsigned int n, unsigned int i, void * data) {
+    fa_sfm_kprep_args_t * a = (fa_sfm_kprep_args_t *) data;
+    if (i == 0) {
+        a->softmax_fn(th, 1, 0, a->sargs);
+    } else {
+        fa_w8a8_k_prep_thread(th, n - 1, i - 1, a->kargs);
+    }
+}
+
+static void fa_phase_softmax_with_k_prep(struct hmx_fa_context * factx,
+                                         fa_softmax_args_t *     sargs,
+                                         uint32_t                k_rows,
+                                         size_t                  k_src_stride,
+                                         void *                  curr_k,
+                                         uint32_t                k_start,
+                                         size_t                  k_buf_idx) {
+    work_queue_t        wp    = factx->octx->ctx->hvx_queue;
+    fa_k_int_args_t     kargs = { factx, k_rows, k_src_stride, curr_k, k_start, 0, k_buf_idx };
+    fa_sfm_kprep_args_t a     = { sargs, fa_pick_softmax_fn(factx, sargs), &kargs };
+    const uint32_t n_ct = hmx_ceil_div(k_rows, HMX_W8A8_TILE_N_COLS);
+    const uint32_t n    = 1 + (uint32_t) hex_smin((size_t) factx->n_hvx - 1, (size_t) n_ct);
+    work_queue_run(wp, fa_sfm_kprep_thread, &a, n);
 }
 
 typedef struct {
@@ -5407,6 +5684,11 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
     factx.is_dst_fp32    = (dst->type == HTP_TYPE_F32);
     factx.pipeline       = (kparams->flags & HTP_FA_FLAG_PIPELINE) != 0;
     factx.is_w8a8        = (kparams->kernel_type == HTP_FA_KERNEL_HMX_W8A8);
+    factx.fast_vprep     = (kparams->flags & HTP_FA_FLAG_FAST_VPREP) != 0;
+    factx.sfm_kprep      = (kparams->flags & HTP_FA_FLAG_SFM_KPREP) != 0;
+    factx.q4_packed      = (kparams->flags & HTP_FA_FLAG_Q4_PACKED) != 0;
+    factx.sfm_fast       = (kparams->flags & HTP_FA_FLAG_SFM_FAST) != 0;
+    factx.aligned_ld     = (kparams->flags & HTP_FA_FLAG_ALIGNED_LD) != 0;
     factx.mask_broadcast = (kparams->flags & HTP_FA_FLAG_MASK_BCAST) != 0;
     factx.bias_mode      = htp_fa_bias_mode_from_flags(kparams->flags);
     if (mask) {
@@ -5818,6 +6100,12 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
                         }
 
                         // ---- 4. Pop and run K-prep for next active block & push next QK-dot ----
+                        // sfm_kprep: the K prep of the next block runs with the softmax of this block (step 6), its QK-dot is pushed after that
+                        const bool sfm_kprep = factx.is_w8a8 && factx.sfm_kprep && n_hvx >= 2 &&
+                                               hmx_ceil_div(n_rows_g, 64) == 1 && step + 1 < n_active_blocks;
+                        void *     sk_next_k     = NULL;
+                        uint32_t   sk_next_start = 0;
+                        uint32_t   sk_next_rows  = 0;
                         if (step + 1 < n_active_blocks) {
                             const uint32_t next_blk   = active_blocks[step + 1];
                             const uint32_t next_start = next_blk * Bc;
@@ -5825,6 +6113,11 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
                             const size_t   next_buf   = 1 - buf_idx;
 
                             void * next_k = (void *) dma_queue_pop(dma_q).dst;
+                            if (sfm_kprep) {
+                                sk_next_k     = next_k;
+                                sk_next_start = next_start;
+                                sk_next_rows  = next_rows;
+                            } else {
                             fa_phase_k_interleave(&factx, next_rows, k_src_stride, next_k, next_start, next_buf);
 
                             if (factx.is_w8a8) {
@@ -5848,6 +6141,7 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
                                 qk_job[next_buf].hmx_scales     = factx.vtcm_hmx_scales_qk;
                                 hmx_queue_push(hmx_q, hmx_queue_make_desc(hmx_fa_qk_dot_worker, &qk_job[next_buf]));
                             }
+                            } // !sfm_kprep
                         }
 
                         // ---- 5. Wait for current block's QK-dot to finish ----
@@ -5880,7 +6174,22 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
                         sargs.slopes               = factx.vtcm_slopes;
 
                         // Run Softmax on HVX (blocking call)
-                        fa_phase_softmax_and_build_d(&factx, &sargs, n_row_tiles, n_row_tiles_g_br);
+                        if (sfm_kprep) {
+                            const size_t next_buf = 1 - buf_idx;
+                            fa_phase_softmax_with_k_prep(&factx, &sargs, sk_next_rows, k_src_stride, sk_next_k, sk_next_start, next_buf);
+
+                            // Push next QK-dot after PV(step - 1): pop order below retires PV(step - 1) first
+                            w8a8_qk_job[next_buf].q_tiles        = (const uint8_t *) factx.vtcm_q_tiles;
+                            w8a8_qk_job[next_buf].k_tiles        = (const uint8_t *) factx.vtcm_k_tiles[next_buf];
+                            w8a8_qk_job[next_buf].k_bias         = factx.vtcm_k_bias[next_buf];
+                            w8a8_qk_job[next_buf].s_tiles        = (uint8_t *) factx.vtcm_s_tiles[next_buf];
+                            w8a8_qk_job[next_buf].n_row_tiles_64 = n_row_tiles_64;
+                            w8a8_qk_job[next_buf].n_col_tiles    = (uint32_t) hmx_ceil_div(sk_next_rows, HMX_W8A8_TILE_N_COLS);
+                            w8a8_qk_job[next_buf].n_dot_tiles    = DK / 32;
+                            hmx_queue_push(hmx_q, hmx_queue_make_desc(hmx_fa_w8a8_qk_dot_worker, &w8a8_qk_job[next_buf]));
+                        } else {
+                            fa_phase_softmax_and_build_d(&factx, &sargs, n_row_tiles, n_row_tiles_g_br);
+                        }
 
                         // Wait for HMX O update / PV for step - 1 to finish
                         if (step > 0) {

@@ -47,6 +47,11 @@ enum htp_fa_flags {
     HTP_FA_FLAG_PIPELINE     = (1u << 3), // pipelined HMX execution
     HTP_FA_FLAG_INDEXED_BIAS = (1u << 4), // indexed bias (src[6] table, src[7] I32 indices): score += mask + table[bins[ic, t], head, t]
     HTP_FA_FLAG_BIAS_F32     = (1u << 5), // indexed-bias table is F32 (otherwise F16)
+    HTP_FA_FLAG_FAST_VPREP   = (1u << 6), // W8A8: branch-free V prep for full 32-row tiles
+    HTP_FA_FLAG_SFM_KPREP    = (1u << 7), // W8A8 pipeline: single-thread softmax runs alongside next K prep
+    HTP_FA_FLAG_Q4_PACKED    = (1u << 8), // W8A8 Q4_0 K/V prep: expand nibbles once per 4 interleaved rows
+    HTP_FA_FLAG_SFM_FAST     = (1u << 9), // W8A8 softmax: schedulable loops, fused exp/sum/quant pass
+    HTP_FA_FLAG_ALIGNED_LD   = (1u << 10), // W8A8 Q4_0 packed prep: aligned VTCM loads + rotate instead of unaligned loads
 };
 
 // Indexed-bias table dtype as seen by the kernels
@@ -76,8 +81,8 @@ static inline void htp_fa_mdev_teams(uint32_t n_kv_heads, uint32_t mdev_count, b
 
 struct htp_fa_kernel_params {
     uint8_t  kernel_type;        // enum htp_fa_kernel_type
-    uint8_t  flags;              // bitmask of enum htp_fa_flags
     uint8_t  n_hvx;              // Number of threads to run
+    uint16_t flags;              // bitmask of enum htp_fa_flags
 
     // Common parameters
     uint16_t Br;
